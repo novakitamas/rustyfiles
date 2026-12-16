@@ -17,6 +17,7 @@ pub mod apps_direct;
 pub mod bench;
 pub mod cert;
 pub mod clipboard;
+pub mod credentials;
 pub mod collate;
 pub mod vfiles;
 pub mod complete;

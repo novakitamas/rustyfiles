@@ -66,7 +66,7 @@ const KEEP_PRIVATE: &[&str] = &[
 /// Newer fields whose page is not mapped above yet: until a page lists them, only the reset-all puts them back.
 const ONLY_RESET_ALL: &[&str] = &[
 
-    "dock_hide_places", "drive_place_icons", "drive_places", "explorer_sidebar_width", 
+    "dock_hide_places", "drive_place_icons", "drive_places", "explorer_sidebar_width", "ftp_sites", 
     "hd_pinned_top", "own_thumbnails", "restore_session", "sidebar_bin_in_list", 
     "accent_active_tab", "accent_address_bar", "accent_commandbar", "archive_choices", "cursor_blur", "cursor_blur_hide", "cursor_blur_length", "cursor_blur_opacity", "cursor_blur_speed", "cursor_shake", "details_name_only", "dialog_placement", "dock_backdrop_hide_maximized", "dock_bar_app_theme", "dock_hyperisland", "dock_icon_shadow", "dock_keep_thin_on_hover", "dock_language_hint", "dock_left_centre", "dock_left_centre_space", "dock_reveal_delay", "dock_show_task_manager", "dock_start_app_overview", "dock_start_icon", "dock_tray_all_icons", "dock_volume_mixer", "dock_win_search", "dock_window_titles", "double_click_closes_tab", "folder_animations", "folder_size_on_hover", "heatmap_style", "hg_flat_maximized", "home_drives_list", "new_tabs_beside", "paste_image_format", "preview_autoplay_video", "preview_compare", "preview_narrow_mode", "quicklook_path", "seasonal_decor_no_dock", "shell_volume_keys", "sidebar_groups_on", "sidebar_recent", "snip_sound", "space_seer", "usb_stop_hotkey", "usb_stop_hotkey_keys", "vertical_tabs", "vertical_tabs_collapsed", "vertical_tabs_width",
 ];
@@ -171,7 +171,7 @@ const FIELD_NAMES: &[&str] = &[
     "toolbar_windows_icons", "sidebar_windows_icons", "toolbar_accent_icons", "menu_windows_icons", 
     "toolbar_commands", "preview_width", "preview_position", "props_size", "app_icon", 
     "preview_height", "preview_details", "renderer", "restore_session", "session_tabs", 
-    "session_active", "session_panes", "session_tab_marks", "saved_sessions", "pinned", 
+    "session_active", "session_panes", "session_tab_marks", "saved_sessions", "pinned", "ftp_sites", 
     "folder_aliases", "hidden_drives", "hidden_places", "accent_color", "open_rules", 
     "open_packaged_alone", "run_in_background", "show_perf_info", "notify_long_ops", 
     "sound_long_ops", "auto_update", "beta_updates", "first_start_ms", "starts", "star_asked", 

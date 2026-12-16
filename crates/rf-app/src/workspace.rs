@@ -2619,6 +2619,7 @@ impl Workspace {
                 });
             }
             FolderEvent::SftpQuestion(q) => crate::sftp_ask::ask(q.clone(), emitter.downgrade(), window, cx),
+            FolderEvent::FtpQuestion(q) => crate::ftp_dialog::ask(q.clone(), emitter.downgrade(), window, cx),
             FolderEvent::BulkRename(paths) => this.open_bulk_rename(paths.clone(), window, cx),
             FolderEvent::AddToShelf(paths) => {
                 let paths = paths.clone();
@@ -5555,6 +5556,43 @@ impl Workspace {
                 Item::action(t!("Kenar çubuğuna sabitle"), MenuIcon::Lucide(L::Pin), with(|ws, p, _, cx| ws.set_pinned(p, true, cx)))
             },
         ];
+        let path_url = path.to_string_lossy().replace('\\', "/");
+        if let Some(ix) = cx.global::<crate::settings::Settings>().ftp_sites.iter().position(|s| s.url() == path_url) {
+            let me_edit = me.clone();
+            items.push(Item::action(t!("Edit FTP server…"), MenuIcon::Lucide(L::Pencil), move |window, cx| {
+                let Some(site) = cx.global::<crate::settings::Settings>().ftp_sites.get(ix).cloned() else { return };
+                let me = me_edit.clone();
+                crate::ftp_dialog::show_edit(ix, site, window, cx, move |url, window, cx| {
+                    let _ = me.update(cx, |ws, cx| ws.navigate(Location::Path(PathBuf::from(url)), window, cx));
+                });
+            }));
+            let remove_url = path_url.clone();
+            let me_remove = me.clone();
+            items.push(Item::action(t!("Remove FTP server…"), MenuIcon::Lucide(L::Trash), move |_, cx| {
+                let removed = cx
+                    .global::<crate::settings::Settings>()
+                    .ftp_sites
+                    .iter()
+                    .find(|s| s.url() == remove_url)
+                    .cloned();
+                let Some(site) = removed else { return };
+                if let Some(u) = rf_win::ftp::FtpUrl::parse(&site.url()) {
+                    let target = u.target();
+                    let name = site.display_name();
+                    rf_win::ftp::forget_session_password(&target);
+                    // (Credential Manager is a system service: never wait for it on the interface thread)
+                    let vault_target = target.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = rf_win::ftp::forget_saved_password(&vault_target) {
+                            log::warn!("ftp: forgetting the saved password of {name}: {e}");
+                        }
+                    });
+                }
+                let kept_url = site.url();
+                crate::settings::update(cx, move |s| s.ftp_sites.retain(|x| x.url() != kept_url));
+                let _ = me_remove.update(cx, |ws, cx| ws.places.update(cx, |p, cx| p.refresh(cx)));
+            }));
+        }
         if cx.global::<crate::settings::Settings>().sidebar_recent > 0 && crate::folder_history::is_listed(&path) {
             items.push(Item::action(t!("Son klasörlerden kaldır"), MenuIcon::Lucide(L::ListX), with(|_, p, _, cx| {
                 crate::folder_history::forget(Some(&p));
@@ -8261,9 +8299,31 @@ impl Workspace {
             let active = cur == net;
             col = col.child(self.sidebar_item("sb-net-all".into(), L::Network, p.text_secondary, t!("Ağ").to_string(), net, active, false, None, p, cx, &["network-workgroup", "network-server", "folder-remote"]));
             for (i, (name, target)) in network.into_iter().enumerate() {
+                let ftp = rf_win::ftp::is_ftp(&target);
                 let loc = Location::Path(target);
                 let active = cur == loc;
-                col = col.child(self.sidebar_item(("sb-net", i).into(), L::Network, p.text_secondary, name, loc, active, false, None, p, cx, &["folder-network", "folder-remote", "network-server"]));
+                let icon = if ftp { L::Server } else { L::Network };
+                col = col.child(self.sidebar_item(("sb-net", i).into(), icon, p.text_secondary, name, loc, active, false, None, p, cx, &["folder-network", "folder-remote", "network-server"]));
+            }
+            if !rail {
+                col = col.child(
+                    div()
+                        .id("sb-net-add")
+                        .mx_1()
+                        .px_2()
+                        .h(px(30.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded(theme::RADIUS_SM)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .text_sm()
+                        .text_color(p.text_secondary)
+                        .child(Icon::new(L::Plus).size(px(14.)))
+                        .child(t!("Add FTP server…"))
+                        .on_click(cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(AddFtpServer), cx))),
+                );
             }
             col = col.children(net_drive_rows);
         }
@@ -10735,6 +10795,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &DisconnectNetworkDrive, window, _| {
                 let owner = Self::hwnd(window).unwrap_or(0);
                 std::thread::spawn(move || rf_win::network::disconnect_drive_dialog(owner));
+            }))
+            .on_action(cx.listener(|_, _: &AddFtpServer, window, cx| {
+                let me = cx.entity().downgrade();
+                crate::ftp_dialog::show_add(window, cx, move |url, window, cx| {
+                    let _ = me.update(cx, |ws, cx| ws.navigate(Location::Path(PathBuf::from(url)), window, cx));
+                });
             }))
             .on_action(cx.listener(|this, _: &GoForward, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx))))
             .on_action(cx.listener(|this, _: &GoUp, window, cx| this.nav_history(window, cx, |v, cx| v.up(cx))))

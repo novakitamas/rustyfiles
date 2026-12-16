@@ -971,6 +971,74 @@ pub enum DialogPlacement {
     TopLeft,
 }
 
+/// One saved FTP location ("Add FTP server…"): its server, user, data-connection mode and whether it uses explicit FTPS.
+/// A password is never stored here; Windows Credential Manager holds it when "Remember" is ticked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FtpSite {
+    pub host: String,
+    #[serde(default = "default_ftp_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub anonymous: bool,
+    #[serde(default)]
+    pub mode: rf_win::ftp::FtpMode,
+    #[serde(default)]
+    pub tls: bool,
+    /// Whether the user asked to remember this site's password (the password itself lives in Windows Credential Manager).
+    #[serde(default)]
+    pub remember: bool,
+}
+
+fn default_ftp_port() -> u16 {
+    21
+}
+
+impl FtpSite {
+    /// The address the app opens and saves: no password is ever part of it.
+    pub fn url(&self) -> String {
+        let scheme = if self.tls { "ftps" } else { "ftp" };
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        let user = if self.anonymous {
+            String::new()
+        } else {
+            self.user.as_deref().filter(|u| !u.is_empty()).map(|u| format!("{u}@")).unwrap_or_default()
+        };
+        let port = if self.port == 21 { String::new() } else { format!(":{}", self.port) };
+        format!("{scheme}://{user}{host}{port}/")
+    }
+
+    /// How the location is named in the sidebar and Home's network tiles: `ftp://[user@]host[:port]` (or `ftps://…`).
+    pub fn display_name(&self) -> String {
+        let scheme = if self.tls { "ftps" } else { "ftp" };
+        let host = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let host = if self.port == 21 { host } else { format!("{host}:{}", self.port) };
+        let user = if self.anonymous {
+            String::new()
+        } else {
+            self.user.as_deref().filter(|u| !u.is_empty()).map(|u| format!("{u}@")).unwrap_or_default()
+        };
+        format!("{scheme}://{user}{host}")
+    }
+
+    /// The options the FTP backend keeps for this location (mode, FTPS, anonymous).
+    pub fn options(&self) -> rf_win::ftp::FtpOptions {
+        rf_win::ftp::FtpOptions {
+            host: self.host.clone(),
+            port: self.port,
+            user: if self.anonymous { None } else { self.user.clone() },
+            anonymous: self.anonymous,
+            mode: self.mode,
+            tls: self.tls,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -1129,6 +1197,9 @@ pub struct Settings {
     pub saved_sessions: Vec<NamedSession>,
     /// User pins. `None` = the default known folders.
     pub pinned: Option<Vec<PathBuf>>,
+    /// Saved FTP servers, listed with the network locations; passwords live in Windows Credential Manager, not here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ftp_sites: Vec<FtpSite>,
     /// Folder aliases: `@name` in the address box (Files' folder aliases).
     pub folder_aliases: std::collections::BTreeMap<String, PathBuf>,
     /// The drives that are not listed (the sidebar, the Home page, the address bar's list of drives), as letters ("V"). A drive
@@ -2159,6 +2230,7 @@ impl Default for Settings {
             session_active: 0,
             saved_sessions: Vec::new(),
             pinned: None,
+            ftp_sites: Vec::new(),
             folder_aliases: Default::default(),
             hidden_drives: Vec::new(),
             hidden_places: Vec::new(),
@@ -3104,6 +3176,7 @@ impl Settings {
         rf_win::openrules::set_open_alone(self.open_packaged_alone);
         rf_win::shell::set_terminal(&self.terminal_path, &self.terminal_profile);
         rf_win::git_program::set(&self.git_path);
+        rf_win::ftp::set_sites(self.ftp_sites.iter().map(FtpSite::options).collect());
         rf_win::drives::set_hidden(rf_win::drives::mask_of_letters(&self.hidden_drives));
         // (a text that is no colour is no colour: Windows' accent)
         rf_win::accent::set_override(rf_win::accent::parse_hex(&self.accent_color));
@@ -3467,6 +3540,32 @@ mod tests {
         let text = toml::to_string_pretty(&s).unwrap();
         let back = super::Settings::parse_migrated(&text).unwrap();
         assert_eq!(back.pinned, Some(vec![url]), "{text}");
+    }
+
+    #[test]
+    fn ftp_sites_round_trip_without_passwords() {
+        use super::FtpSite;
+        let mut s = super::Settings::default();
+        assert!(s.ftp_sites.is_empty());
+        assert!(!toml::to_string_pretty(&s).unwrap().contains("ftp_sites"), "the default has no empty list");
+        s.ftp_sites = vec![FtpSite {
+            host: "example.com".into(),
+            port: 2121,
+            user: Some("me".into()),
+            anonymous: false,
+            mode: rf_win::ftp::FtpMode::Active,
+            tls: true,
+            remember: true,
+        }];
+        let text = toml::to_string_pretty(&s).unwrap();
+        assert!(!text.to_lowercase().contains("password"), "{text}");
+        let back = super::Settings::parse_migrated(&text).unwrap();
+        assert_eq!(back.ftp_sites, s.ftp_sites, "{text}");
+        assert_eq!(back.ftp_sites[0].url(), "ftps://me@example.com:2121/");
+        assert_eq!(back.ftp_sites[0].display_name(), "ftps://me@example.com:2121");
+        let anon = FtpSite { host: "::1".into(), port: 21, user: Some("ignored".into()), anonymous: true, mode: rf_win::ftp::FtpMode::Passive, tls: false, remember: false };
+        assert_eq!(anon.url(), "ftp://[::1]/");
+        assert_eq!(anon.options().user, None);
     }
 
     #[test]

@@ -156,7 +156,7 @@ pub fn copy_ftp(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
     let names = items.iter().map(|(u, _)| u.rsplit('/').next().unwrap_or_default()).collect::<Vec<_>>().join(", ");
     let title = format!("{} {}", t!("Cihazdan kopyalanıyor:"), names);
     let pending = Pending::begin();
-    crate::status_center::start(cx, title, move |_| {
+    crate::status_center::start(cx, title, move |t| {
         // (held until the files are on the clipboard, or the copy gave up)
         let _pending = pending;
         let seq = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(0);
@@ -165,7 +165,10 @@ pub fn copy_ftp(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
         std::fs::create_dir_all(&dest)?;
         let mut real = Vec::new();
         for (url, is_dir) in &items {
-            real.push(rf_win::ftp::download_into(url, *is_dir, &dest)?);
+            let Some(made) = rf_win::ftp::download_into_tracked(url, *is_dir, &dest, &t)? else {
+                return Ok(false);
+            };
+            real.push(made);
         }
         if rf_win::clipboard::sequence() != seq {
             return Ok(true);
@@ -178,10 +181,13 @@ pub fn copy_ftp(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
         });
         let ours = rx.recv().map_err(|_| anyhow::anyhow!("clipboard"))??;
         if cut {
+            let tdel = t.clone();
             std::thread::spawn(move || {
                 delete_once_moved(real, ours, move || {
                     for (url, is_dir) in &items {
-                        rf_win::ftp::delete(url, *is_dir)?;
+                        if !rf_win::ftp::delete_tracked(url, *is_dir, &tdel)? {
+                            break;
+                        }
                     }
                     Ok(())
                 })

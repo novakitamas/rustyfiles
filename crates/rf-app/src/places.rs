@@ -631,21 +631,24 @@ impl Places {
         let mut hidden = rf_win::drives::hidden();
         // and the pins, when they change anywhere (a pinned folder deleted or renamed: `pins_follow`)
         let mut pins = cx.global::<crate::settings::Settings>().pinned.clone();
+        let mut ftp_sites = cx.global::<crate::settings::Settings>().ftp_sites.clone();
         let mut recycle_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let mut show_libraries = cx.global::<crate::settings::Settings>().show_libraries;
         cx.observe_global::<crate::settings::Settings>(move |p, cx| {
             let now = rf_win::drives::hidden();
             let settings = cx.global::<crate::settings::Settings>();
             let now_pins = settings.pinned.clone();
+            let now_ftp = settings.ftp_sites.clone();
             let now_libraries = settings.show_libraries;
             let now_recycle_theme = settings.windows_file_explorer_theme;
             if recycle_theme && !now_recycle_theme {
                 p.set_recycle_icon_hovered(false, cx);
             }
             recycle_theme = now_recycle_theme;
-            if now != hidden || now_pins != pins || now_libraries != show_libraries {
+            if now != hidden || now_pins != pins || now_ftp != ftp_sites || now_libraries != show_libraries {
                 hidden = now;
                 pins = now_pins;
+                ftp_sites = now_ftp;
                 show_libraries = now_libraries;
                 p.refresh(cx);
             }
@@ -871,6 +874,7 @@ impl Places {
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let user_pins = cx.try_global::<crate::settings::Settings>().and_then(|s| s.pinned.clone());
+        let ftp_sites = cx.try_global::<crate::settings::Settings>().map(|s| s.ftp_sites.clone()).unwrap_or_default();
         // (the libraries are listed in the sidebar only when the setting is on; reading them costs 30 to 50 ms of CPU at a start, and a
         // library that is opened some other way is read by its own listing: `Msg::LibrarySave`)
         let want_libraries = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.show_libraries);
@@ -909,7 +913,9 @@ impl Places {
             // (less the drives the user hides and the ones Explorer hides)
             let drives = rf_win::drives::visible_drives();
             let libraries = if want_libraries { rf_win::libraries::list() } else { Vec::new() };
-            let network = rf_win::network::network_shortcuts();
+            let mut network = rf_win::network::network_shortcuts();
+            network.extend(ftp_sites.iter().map(|s| (s.display_name(), PathBuf::from(s.url()))));
+            network.sort_by(|a, b| rf_core::sort::natural_cmp(&a.0, &b.0));
             log::debug!("places: pins, drives, libraries and network read in {} ms", t.elapsed().as_millis());
             (pinned, user_folders, drives, libraries, network)
         });

@@ -1150,10 +1150,12 @@ fn transfer_now(
         start_with(
             cx,
             title,
-            move |_| {
+            move |t| {
                 noted.note(kind, &sources, &dest);
                 for s in &sources {
-                    rf_win::ftp::upload_tree(s, &url)?;
+                    if !rf_win::ftp::upload_tree_tracked(s, &url, &t)? {
+                        return Ok(false);
+                    }
                 }
                 if kind == Transfer::Move {
                     fileops::delete(&sources, false)?;

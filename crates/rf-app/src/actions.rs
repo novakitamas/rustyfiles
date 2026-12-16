@@ -97,6 +97,7 @@ gpui_kit::actions!(
         ViewPhotos,
         Undo,
         MapNetworkDrive,
+        AddFtpServer,
         RestartApp,
         SaveSession,
         DisconnectNetworkDrive,

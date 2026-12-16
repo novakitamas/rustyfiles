@@ -397,7 +397,8 @@ impl FolderView {
         // items of an FTP server: as a phone's, fetched by Windows' engine into a temp folder and those copies put on the clipboard
         // (issue 223: the clipboard got the `ftp://` addresses, which no paste can use)
         if paths.first().is_some_and(|p| rf_win::ftp::is_ftp(p)) {
-            crate::shell_view::copy_ftp(cx, self.ftp_items(&paths), kind == Transfer::Move);
+            let items = self.ftp_items(&paths).into_iter().map(|(url, is_dir, link)| (url, is_dir && !link)).collect();
+            crate::shell_view::copy_ftp(cx, items, kind == Transfer::Move);
             return;
         }
         let in_archive = self.current_dir().is_some_and(|d| crate::archive_view::is_browsable_path(&d));
@@ -517,21 +518,24 @@ impl FolderView {
         .detach();
     }
 
-    /// FTP items of this listing as (address, is a folder), for the server's own operations.
-    pub(crate) fn ftp_items(&self, paths: &[PathBuf]) -> Vec<(String, bool)> {
+    /// FTP items of this listing as (address, is a folder, is a link), for the server's own operations.
+    pub(crate) fn ftp_items(&self, paths: &[PathBuf]) -> Vec<(String, bool, bool)> {
         paths
             .iter()
             .map(|p| {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let is_dir = self.entries.iter().any(|e| *e.name == *name && e.is_dir());
-                (p.to_string_lossy().replace('\\', "/"), is_dir)
+                let entry = self.entries.iter().find(|e| *e.name == *name);
+                let is_dir = entry.is_some_and(|e| e.is_dir());
+                let link = entry.is_some_and(|e| e.is_symlink());
+                (p.to_string_lossy().replace('\\', "/"), is_dir, link)
             })
             .collect()
     }
 
     /// Delete on an FTP server: for good (it has no recycle bin), after asking; the server deletes, then the list is read again.
     fn delete_on_ftp(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let items = self.ftp_items(&paths);
+        // a link to a folder is deleted as a link (DELE), not by walking into its target
+        let items: Vec<(String, bool)> = self.ftp_items(&paths).into_iter().map(|(url, is_dir, link)| (url, is_dir && !link)).collect();
         let what = if paths.len() == 1 { format!("\"{}\"", rf_core::history::display_name(&paths[0])) } else { crate::i18n::items(paths.len()) };
         let view = cx.entity().downgrade();
         crate::prompt::show(
@@ -545,9 +549,11 @@ impl FolderView {
                     crate::status_center::start_with(
                         cx,
                         title,
-                        move |_| {
+                        move |t| {
                             for (url, is_dir) in &items {
-                                rf_win::ftp::delete(url, *is_dir)?;
+                                if !rf_win::ftp::delete_tracked(url, *is_dir, &t)? {
+                                    return Ok(false);
+                                }
                             }
                             Ok(true)
                         },
@@ -686,20 +692,34 @@ impl FolderView {
             let _ = tx.send(rf_win::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
         });
         if rf_win::ftp::is_ftp(&dir) {
-            // FTP: upload the clipboard files (folders are skipped), then refresh
+            // FTP: upload the clipboard files in the Status Center (progress and cancel), then refresh
             let url = dir.to_string_lossy().into_owned();
+            let view = cx.entity().downgrade();
             cx.spawn(async move |this, cx| {
-                if let Ok(Some((paths, _))) = rx.await {
-                    let work = cx.background_spawn(async move {
-                        // (folders with all they hold)
-                        for p in &paths {
-                            if let Err(e) = rf_win::ftp::upload_tree(p, &url) {
-                                log::warn!("ftp upload {p:?}: {e}");
-                            }
-                        }
+                if let Ok(Some((paths, kind))) = rx.await {
+                    let _ = this.update(cx, move |_, cx| {
+                        let title = format!("{}: {}", t!("Kopyalanıyor"), crate::i18n::items(paths.len()));
+                        let view = view.clone();
+                        let url = url.clone();
+                        crate::status_center::start_with(
+                            cx,
+                            title,
+                            move |t| {
+                                for p in &paths {
+                                    if !rf_win::ftp::upload_tree_tracked(p, &url, &t)? {
+                                        return Ok(false);
+                                    }
+                                }
+                                if kind == Transfer::Move {
+                                    rf_win::fileops::delete(&paths, false)?;
+                                }
+                                Ok(true)
+                            },
+                            Some(Box::new(move |_, cx| {
+                                let _ = view.update(cx, |v, cx| v.refresh(cx));
+                            })),
+                        );
                     });
-                    work.await;
-                    let _ = this.update(cx, |v, cx| v.refresh(cx));
                 }
             })
             .detach();
@@ -1588,7 +1608,8 @@ impl FolderView {
         if items.first().is_some_and(|p| rf_win::ftp::is_ftp(p)) {
             let bytes: u64 = self.selected.iter().filter_map(|&i| self.entries.get(i as usize)).map(|e| e.size).sum();
             if bytes <= DRAG_EXTRACT_MAX {
-                drag_ftp_items_out(self.ftp_items(&items));
+                let ftp = self.ftp_items(&items).into_iter().map(|(url, is_dir, link)| (url, is_dir && !link)).collect();
+                drag_ftp_items_out(ftp);
                 return;
             }
         }
