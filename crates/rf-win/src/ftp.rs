@@ -11,7 +11,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,16 @@ pub const MAX_REMEMBERED_PASSWORD: usize = 5 * 512;
 const CONNECT_FOR: Duration = Duration::from_secs(15);
 /// How long the control connection and a data connection may wait for the server.
 const DATA_FOR: Duration = Duration::from_secs(20);
+/// How long an idle pooled connection may be reused before it is closed.
+const POOL_IDLE_FOR: Duration = Duration::from_secs(45);
+/// How many idle connections are kept per site.
+const POOL_MAX_IDLE: usize = 1;
+/// How many connections a directory transfer may use at once (passive mode only).
+const MAX_TRANSFER_WORKERS: usize = 4;
+/// How often a running transfer checks for a pause or cancel.
+const CHECK_FOR: Duration = Duration::from_millis(25);
+/// How often progress is sent to the Status Center.
+const REPORT_FOR: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FtpUrl {
@@ -44,7 +54,7 @@ pub struct FtpUrl {
 }
 
 /// Passive or Active data connection; Passive is the default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FtpMode {
     #[default]
@@ -191,6 +201,7 @@ fn configured_sites() -> &'static Mutex<HashMap<String, FtpOptions>> {
 pub fn set_sites(sites: Vec<FtpOptions>) {
     let map = sites.into_iter().map(|s| (s.target(), s)).collect();
     *configured_sites().lock().unwrap() = map;
+    invalidate_pool();
 }
 
 fn options_for(u: &FtpUrl) -> FtpOptions {
@@ -225,6 +236,7 @@ pub fn set_password(target: &str, password: String) {
         target.to_string(),
         SessionPassword { password, remember: false, forget: None },
     );
+    invalidate_pool();
 }
 
 /// The password for `target`, tried on the next connection and saved in Windows Credential Manager only once a login
@@ -240,23 +252,29 @@ pub fn set_password_remembered(target: &str, password: String, remember: bool, f
         target.to_string(),
         SessionPassword { password, remember, forget },
     );
+    invalidate_pool();
     Ok(())
 }
 
 /// Removes the session password of `target` (cheap; Windows Credential Manager is left to [`forget_saved_password`]).
 pub fn forget_session_password(target: &str) {
     session_passwords().lock().unwrap().remove(target);
+    invalidate_pool();
 }
 
 /// Removes the saved password of `target` from Windows Credential Manager (the session's copy is left alone).
 pub fn forget_saved_password(target: &str) -> io::Result<()> {
-    crate::credentials::delete_ftp_password(target)
+    let result = crate::credentials::delete_ftp_password(target);
+    invalidate_pool();
+    result
 }
 
 /// Forgets `target`'s password in this session and removes any saved one.
 pub fn forget_password(target: &str) -> io::Result<()> {
     session_passwords().lock().unwrap().remove(target);
-    crate::credentials::delete_ftp_password(target)
+    let result = crate::credentials::delete_ftp_password(target);
+    invalidate_pool();
+    result
 }
 
 /// Whether `target` has a password in Windows Credential Manager (may block: call off the UI thread).
@@ -271,13 +289,21 @@ pub fn has_session_password(target: &str) -> bool {
 
 /// Marks the session password of `target` (if any) to be saved in Windows Credential Manager once its next login succeeds.
 pub fn remember_session_password(target: &str) -> bool {
-    let mut map = session_passwords().lock().unwrap();
-    if let Some(entry) = map.get_mut(target) {
-        entry.remember = true;
-        true
-    } else {
-        false
+    let found = {
+        let mut map = session_passwords().lock().unwrap();
+        match map.get_mut(target) {
+            Some(entry) => {
+                entry.remember = true;
+                true
+            }
+            None => false,
+        }
+    };
+    if found {
+        // (the next connection must sign in again so the password is saved into Credential Manager)
+        invalidate_pool();
     }
+    found
 }
 
 /// Replaces an encoded [`Question`] with a sentence a log or Status Center card can show: only a folder listing answers
@@ -379,22 +405,30 @@ fn tcp_connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream
 
 // (ring is the provider suppaftp's `rustls-ring` feature brings; the deprecation only notes ring has no post-quantum groups)
 #[allow(deprecated)]
+fn tls_config() -> io::Result<Arc<suppaftp::rustls::ClientConfig>> {
+    static TLS: OnceLock<Result<Arc<suppaftp::rustls::ClientConfig>, String>> = OnceLock::new();
+    let built = TLS.get_or_init(|| {
+        let loaded = rustls_native_certs::load_native_certs();
+        for e in &loaded.errors {
+            log::warn!("ftp tls: reading the system certificates: {e}");
+        }
+        let mut roots = suppaftp::rustls::RootCertStore::empty();
+        for cert in loaded.certs {
+            let _ = roots.add(cert);
+        }
+        let provider = Arc::new(suppaftp::rustls::crypto::ring::default_provider());
+        let config = suppaftp::rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("{}: {e}", tr("FTP bağlantısı")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Arc::new(config))
+    });
+    built.clone().map_err(fail)
+}
+
 fn tls_connector() -> io::Result<RustlsConnector> {
-    let loaded = rustls_native_certs::load_native_certs();
-    for e in &loaded.errors {
-        log::warn!("ftp tls: reading the system certificates: {e}");
-    }
-    let mut roots = suppaftp::rustls::RootCertStore::empty();
-    for cert in loaded.certs {
-        let _ = roots.add(cert);
-    }
-    let provider = Arc::new(suppaftp::rustls::crypto::ring::default_provider());
-    let config = suppaftp::rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| fail(format!("{}: {e}", tr("FTP bağlantısı"))))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(RustlsConnector::from(Arc::new(config)))
+    Ok(RustlsConnector::from(tls_config()?))
 }
 
 struct Conn {
@@ -402,10 +436,164 @@ struct Conn {
     mode: FtpMode,
 }
 
-fn connect(u: &FtpUrl) -> io::Result<Conn> {
-    let opts = options_for(u);
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PoolKey {
+    generation: u64,
+    target: String,
+    mode: FtpMode,
+    anonymous: bool,
+    tls: bool,
+}
+
+struct PooledConn {
+    conn: Conn,
+    idle_since: Instant,
+}
+
+static POOL_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn ftp_pool() -> &'static Mutex<HashMap<PoolKey, Vec<PooledConn>>> {
+    static POOL: OnceLock<Mutex<HashMap<PoolKey, Vec<PooledConn>>>> = OnceLock::new();
+    POOL.get_or_init(Default::default)
+}
+
+/// Drops every reused connection; a credential or site-settings change calls this, and an operation that started
+/// before that change cannot put its connection back in because its pool key has an older generation.
+fn invalidate_pool() {
+    POOL_GEN.fetch_add(1, Ordering::Relaxed);
+    let old: Vec<PooledConn> = {
+        let mut pool = ftp_pool().lock().unwrap();
+        pool.drain().flat_map(|(_, idle)| idle).collect()
+    };
+    if !old.is_empty() {
+        // (closing an FTPS stream may write its close-notify; never do that on the caller's thread, which can be the UI)
+        std::thread::spawn(move || drop(old));
+    }
+}
+
+fn connection_key(u: &FtpUrl, opts: &FtpOptions) -> Option<PoolKey> {
+    // (Active mode creates a listener on each connection; it stays unpooled until tested against real servers)
+    if opts.mode != FtpMode::Passive {
+        return None;
+    }
+    Some(PoolKey {
+        generation: POOL_GEN.load(Ordering::Relaxed),
+        target: u.target(),
+        mode: opts.mode,
+        anonymous: opts.anonymous,
+        tls: opts.tls,
+    })
+}
+
+fn take_pooled(key: &PoolKey) -> Option<Conn> {
+    let current = POOL_GEN.load(Ordering::Relaxed);
+    let mut stale = Vec::new();
+    let found = {
+        let mut pool = ftp_pool().lock().unwrap();
+        pool.retain(|k, idle| {
+            if k.generation == current {
+                true
+            } else {
+                stale.append(idle);
+                false
+            }
+        });
+        if key.generation != current {
+            None
+        } else {
+            let mut found = None;
+            if let Some(idle) = pool.get_mut(key) {
+                while let Some(p) = idle.pop() {
+                    if p.idle_since.elapsed() <= POOL_IDLE_FOR {
+                        found = Some(p.conn);
+                        break;
+                    }
+                }
+                if idle.is_empty() {
+                    pool.remove(key);
+                }
+            }
+            found
+        }
+    };
+    drop(stale);
+    found
+}
+
+fn put_pooled(key: PoolKey, conn: Conn) {
+    if key.generation != POOL_GEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut pool = ftp_pool().lock().unwrap();
+    let idle = pool.entry(key).or_default();
+    idle.retain(|p| p.idle_since.elapsed() <= POOL_IDLE_FOR);
+    if idle.len() < POOL_MAX_IDLE {
+        idle.push(PooledConn { conn, idle_since: Instant::now() });
+    }
+}
+
+/// A connection leased for one operation. Dropping it discards the connection unless `release_now` was called on
+/// success, so a failed, cancelled or timed-out operation never leaves a dirty connection in the pool.
+struct SessionConn {
+    conn: Option<Conn>,
+    key: Option<PoolKey>,
+    release: bool,
+}
+
+impl SessionConn {
+    fn acquire(u: &FtpUrl) -> io::Result<Self> {
+        let opts = options_for(u);
+        let key = connection_key(u, &opts);
+        let mut reused = None;
+        if let Some(k) = &key
+            && let Some(mut conn) = take_pooled(k)
+        {
+            // (a server may have closed an idle session; NOOP detects that before a command could be duplicated)
+            if conn.ftp.noop().is_ok() {
+                reused = Some(conn);
+            }
+        }
+        let (conn, key) = match reused {
+            Some(c) => (c, key),
+            None => {
+                let conn = connect_using(u, &opts)?;
+                // (a login may have forgotten an old saved password and cleared the pool; keep the new connection under
+                // the current generation so it can still be reused)
+                let key = if key.is_some() { connection_key(u, &options_for(u)) } else { None };
+                (conn, key)
+            }
+        };
+        Ok(Self { conn: Some(conn), key, release: false })
+    }
+
+    fn ftp(&mut self) -> &mut RustlsFtpStream {
+        &mut self.conn.as_mut().expect("FTP connection").ftp
+    }
+
+    fn mode(&self) -> FtpMode {
+        self.conn.as_ref().expect("FTP connection").mode
+    }
+
+    fn release_now(mut self) {
+        self.release = true;
+    }
+}
+
+impl Drop for SessionConn {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else { return };
+        if self.release
+            && let Some(key) = self.key.take()
+        {
+            put_pooled(key, conn);
+        }
+    }
+}
+
+fn connect_using(u: &FtpUrl, opts: &FtpOptions) -> io::Result<Conn> {
     let stream = tcp_connect(&u.host, u.port, CONNECT_FOR).map_err(|e| fail(format!("{}: {e}", tr("FTP bağlantısı"))))?;
     let is_ipv6 = stream.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(DATA_FOR));
     let _ = stream.set_write_timeout(Some(DATA_FOR));
     let mut ftp = RustlsFtpStream::connect_with_stream(stream).map_err(|e| wrap(tr("FTP bağlantısı"), e))?;
@@ -449,19 +637,28 @@ fn connect(u: &FtpUrl) -> io::Result<Conn> {
         };
         if let Err(e) = ftp.login(user.as_str(), password.as_str()) {
             if is_auth_refusal(&e) {
+                let mut changed = false;
                 if looks_like_bad_credentials(&e) {
                     if from_session {
                         session_passwords().lock().unwrap().remove(&target);
+                        changed = true;
                     }
                     // (a refused saved password is dropped: it would keep being tried on every later run)
-                    if !from_session && let Err(err) = crate::credentials::delete_ftp_password(&target) {
-                        log::warn!("ftp: forgetting a refused saved password: {err}");
+                    if !from_session {
+                        match crate::credentials::delete_ftp_password(&target) {
+                            Ok(()) => changed = true,
+                            Err(err) => log::warn!("ftp: forgetting a refused saved password: {err}"),
+                        }
                     }
+                }
+                if changed {
+                    invalidate_pool();
                 }
                 return Err(asked(Question::Password { target, wrong: true }));
             }
             if from_session {
                 session_passwords().lock().unwrap().remove(&target);
+                invalidate_pool();
             }
             return Err(wrap(tr("FTP bağlantısı"), e));
         }
@@ -484,10 +681,11 @@ fn connect(u: &FtpUrl) -> io::Result<Conn> {
                 entry.remember = false;
                 entry.forget = None;
             }
-            if saved && let Some(old) = forget.filter(|old| old != &target)
-                && let Err(e) = crate::credentials::delete_ftp_password(&old)
-            {
-                log::warn!("ftp: forgetting the password of the old address: {e}");
+            if saved && let Some(old) = forget.filter(|old| old != &target) {
+                match crate::credentials::delete_ftp_password(&old) {
+                    Ok(()) => invalidate_pool(),
+                    Err(e) => log::warn!("ftp: forgetting the password of the old address: {e}"),
+                }
             }
         }
     }
@@ -579,20 +777,56 @@ fn list_on<T: TlsStream>(ftp: &mut ImplFtpStream<T>, path: &str) -> Result<Vec<E
 /// Lists a remote directory. An error may carry a [`Question`] for the user.
 pub fn list(url: &str) -> io::Result<Vec<Entry>> {
     let u = parsed(url)?;
-    let mut c = connect(&u)?;
-    list_on(&mut c.ftp, &u.path).map_err(|e| wrap_data(tr("FTP listeleme: {error}"), e, c.mode))
+    let mut lease = SessionConn::acquire(&u)?;
+    let mode = lease.mode();
+    match list_on(lease.ftp(), &u.path) {
+        Ok(entries) => {
+            lease.release_now();
+            Ok(entries)
+        }
+        Err(FtpError::ConnectionError(_)) => {
+            // (a pooled session can close right after the health check: a read is safe to try once on a fresh connection)
+            drop(lease);
+            let mut fresh = SessionConn::acquire(&u)?;
+            let mode = fresh.mode();
+            let result = list_on(fresh.ftp(), &u.path).map_err(|e| wrap_data(tr("FTP listeleme: {error}"), e, mode));
+            if result.is_ok() {
+                fresh.release_now();
+            }
+            result
+        }
+        Err(e) => Err(wrap_data(tr("FTP listeleme: {error}"), e, mode)),
+    }
 }
 
-const CHUNK: usize = 64 * 1024;
+const CHUNK: usize = 256 * 1024;
 
-/// One operation's progress and cancellation: bytes where the total is known, the item's name always.
-struct Progress<'a> {
-    tracker: Option<&'a Tracker>,
+fn progress_units(done: u64, total: u64) -> (u32, u32) {
+    if total > 0 {
+        let done = ((done.min(total) as u128 * 1000 / total as u128) as u32).min(1000);
+        (1000, done)
+    } else {
+        (0, 0)
+    }
+}
+
+struct ProgressState {
     base: u64,
     total: u64,
     done: u64,
     last: Instant,
+    last_check: Instant,
     last_name: Option<String>,
+    /// Highest progress (0..=1000) already sent for this operation, so a failed worker's rewind never moves
+    /// the progress bar backwards.
+    reported: u32,
+}
+
+/// One operation's progress and cancellation: bytes where the total is known, the item's name always. Shared by
+/// sequential transfers and by the worker connections of a folder transfer.
+struct Progress<'a> {
+    tracker: Option<&'a Tracker>,
+    state: Mutex<ProgressState>,
 }
 
 impl<'a> Progress<'a> {
@@ -600,46 +834,58 @@ impl<'a> Progress<'a> {
         let (base_done, base_total) = tracker.map_or((0, 0), |t| t.bytes.get());
         let base = if base_total > 0 { base_done.min(base_total) } else { 0 };
         let total = if bytes > 0 { base.saturating_add(bytes) } else { base };
+        let now = Instant::now();
+        let last = now.checked_sub(Duration::from_millis(100)).unwrap_or(now);
         let p = Self {
             tracker,
-            base,
-            total,
-            done: base,
-            last: Instant::now().checked_sub(Duration::from_millis(100)).unwrap_or_else(Instant::now),
-            last_name: None,
+            state: Mutex::new(ProgressState {
+                base,
+                total,
+                done: base,
+                last,
+                last_check: now,
+                last_name: None,
+                reported: 0,
+            }),
         };
         if let Some(t) = tracker {
-            if total > 0 {
-                t.bytes.set(base, total);
-            }
-            let (units, done) = p.units();
+            let (units, done) = {
+                let mut state = p.state.lock().unwrap();
+                if total > 0 {
+                    t.bytes.set(base, total);
+                }
+                let (units, done) = progress_units(state.done, state.total);
+                state.reported = done;
+                (units, done)
+            };
             (t.on_progress)(units, done, None);
         }
         p
     }
 
-    fn set_total_bytes(&mut self, bytes: u64) {
-        let total = self.base.saturating_add(bytes);
-        if total != self.total {
-            self.total = total;
-            if let Some(t) = self.tracker
-                && total > 0
-            {
-                t.bytes.set(self.done.min(total), total);
+    fn set_total_bytes(&self, bytes: u64) {
+        let Some(t) = self.tracker else { return };
+        let mut state = self.state.lock().unwrap();
+        let total = state.base.saturating_add(bytes);
+        if total != state.total {
+            state.total = total;
+            if total > 0 {
+                t.bytes.set(state.done.min(total), total);
             }
+            state.reported = progress_units(state.done, state.total).1;
         }
     }
 
-    fn units(&self) -> (u32, u32) {
-        if self.total > 0 {
-            let done = ((self.done.min(self.total) as u128 * 1000 / self.total as u128) as u32).min(1000);
-            (1000, done)
-        } else {
-            (0, 0)
+    /// Removes bytes counted for a file that failed or was cancelled before it finished.
+    fn rewind(&self, bytes: u64) {
+        if self.tracker.is_none() {
+            return;
         }
+        let mut state = self.state.lock().unwrap();
+        state.done = state.done.saturating_sub(bytes).max(state.base);
     }
 
-    fn cancelled(&mut self) -> bool {
+    fn cancelled(&self) -> bool {
         let Some(t) = self.tracker else { return false };
         while t.paused.load(Ordering::Relaxed) {
             if t.cancel.load(Ordering::Relaxed) {
@@ -650,41 +896,65 @@ impl<'a> Progress<'a> {
         t.cancel.load(Ordering::Relaxed)
     }
 
-    fn report(&mut self, name: Option<&str>, force: bool) {
+    fn report(&self, name: Option<&str>, force: bool) {
         let Some(t) = self.tracker else { return };
-        if let Some(n) = name {
-            self.last_name = Some(n.to_string());
-        }
-        if !force && self.last.elapsed() < Duration::from_millis(50) {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        if !force && now.saturating_duration_since(state.last) < REPORT_FOR {
             return;
         }
-        self.last = Instant::now();
-        if self.total > 0 {
-            t.bytes.set(self.done.min(self.total), self.total);
+        state.last = now;
+        if let Some(n) = name {
+            state.last_name = Some(n.to_string());
         }
-        let (units, done) = self.units();
-        (t.on_progress)(units, done, self.last_name.clone());
+        if state.total > 0 {
+            t.bytes.set(state.done.min(state.total), state.total);
+        }
+        let (full, raw_done) = progress_units(state.done, state.total);
+        let done = if full > 0 { raw_done.max(state.reported) } else { 0 };
+        state.reported = done;
+        let item = state.last_name.clone();
+        // (the lock stays held while the callback runs so workers cannot report an older byte count after a newer one)
+        (t.on_progress)(full, done, item);
     }
 
-    fn start_file(&mut self, name: &str) {
+    fn start_file(&self, name: &str) {
         self.report(Some(name), true);
     }
 
-    fn add(&mut self, bytes: u64, name: &str) -> bool {
-        self.done = self.done.saturating_add(bytes);
-        if self.cancelled() {
+    fn add(&self, bytes: u64, name: &str) -> bool {
+        let Some(t) = self.tracker else { return true };
+        let now = Instant::now();
+        let (check, due) = {
+            let mut state = self.state.lock().unwrap();
+            state.done = state.done.saturating_add(bytes);
+            let check = now.saturating_duration_since(state.last_check) >= CHECK_FOR;
+            if check {
+                state.last_check = now;
+            }
+            let due = now.saturating_duration_since(state.last) >= REPORT_FOR;
+            (check, due)
+        };
+        if check && self.cancelled() {
             return false;
         }
-        self.report(Some(name), false);
+        if due {
+            self.report(Some(name), false);
+            if t.cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+        }
         true
     }
 
-    fn finish(&mut self) {
+    fn finish(&self) {
         let Some(t) = self.tracker else { return };
-        if self.total > 0 {
-            self.done = self.total;
-            t.bytes.set(self.total, self.total);
-            (t.on_progress)(1000, 1000, self.last_name.clone());
+        let mut state = self.state.lock().unwrap();
+        if state.total > 0 {
+            state.done = state.total;
+            state.reported = 1000;
+            t.bytes.set(state.total, state.total);
+            (t.on_progress)(1000, 1000, state.last_name.clone());
         }
     }
 }
@@ -704,12 +974,17 @@ fn delete_inner(url: &str, is_dir: bool, tracker: Option<&Tracker>) -> io::Resul
         return Ok(false);
     }
     let u = parsed(url)?;
-    let mut c = connect(&u).map_err(for_user)?;
-    let mut progress = Progress::new(tracker, 0);
-    delete_on(&mut c.ftp, &u.path, is_dir, 0, c.mode, &mut progress)
+    let mut lease = SessionConn::acquire(&u).map_err(for_user)?;
+    let progress = Progress::new(tracker, 0);
+    let mode = lease.mode();
+    let ok = delete_on(lease.ftp(), &u.path, is_dir, 0, mode, &progress)?;
+    if ok {
+        lease.release_now();
+    }
+    Ok(ok)
 }
 
-fn delete_on<T: TlsStream>(ftp: &mut ImplFtpStream<T>, path: &str, is_dir: bool, depth: u32, mode: FtpMode, progress: &mut Progress) -> io::Result<bool> {
+fn delete_on<T: TlsStream>(ftp: &mut ImplFtpStream<T>, path: &str, is_dir: bool, depth: u32, mode: FtpMode, progress: &Progress) -> io::Result<bool> {
     if progress.cancelled() {
         return Ok(false);
     }
@@ -744,17 +1019,27 @@ fn delete_on<T: TlsStream>(ftp: &mut ImplFtpStream<T>, path: &str, is_dir: bool,
 /// Renames `url` to `new_name` in the same directory.
 pub fn rename(url: &str, new_name: &str) -> io::Result<()> {
     let u = parsed(url)?;
-    let mut c = connect(&u).map_err(for_user)?;
+    let mut lease = SessionConn::acquire(&u).map_err(for_user)?;
     let parent = u.path.rsplit_once('/').map_or("/", |(p, _)| if p.is_empty() { "/" } else { p }).to_string();
     let to = join(&parent, new_name);
-    c.ftp.rename(u.path.as_str(), to.as_str()).map_err(|e| wrap_data(tr("FTP yeniden adlandırma"), e, c.mode))
+    let mode = lease.mode();
+    let result = lease.ftp().rename(u.path.as_str(), to.as_str()).map_err(|e| wrap_data(tr("FTP yeniden adlandırma"), e, mode));
+    if result.is_ok() {
+        lease.release_now();
+    }
+    result
 }
 
 /// Makes the directory `name` inside `dir_url`.
 pub fn make_dir(dir_url: &str, name: &str) -> io::Result<()> {
     let u = parsed(dir_url)?;
-    let mut c = connect(&u).map_err(for_user)?;
-    c.ftp.mkdir(join(&u.path, name)).map_err(|e| wrap_data(tr("FTP klasör oluşturma"), e, c.mode))
+    let mut lease = SessionConn::acquire(&u).map_err(for_user)?;
+    let mode = lease.mode();
+    let result = lease.ftp().mkdir(join(&u.path, name)).map_err(|e| wrap_data(tr("FTP klasör oluşturma"), e, mode));
+    if result.is_ok() {
+        lease.release_now();
+    }
+    result
 }
 
 struct DownloadPlan {
@@ -770,7 +1055,7 @@ fn plan_download<T: TlsStream>(
     local: &Path,
     depth: u32,
     mode: FtpMode,
-    progress: &mut Progress,
+    progress: &Progress,
     plan: &mut DownloadPlan,
 ) -> io::Result<bool> {
     if progress.cancelled() {
@@ -808,12 +1093,71 @@ fn plan_download<T: TlsStream>(
     Ok(true)
 }
 
+/// One-pass download of an untracked folder: lists each folder, makes it locally and downloads the files in it.
+fn download_tree_now<T: TlsStream>(
+    ftp: &mut ImplFtpStream<T>,
+    path: &str,
+    local: &Path,
+    depth: u32,
+    mode: FtpMode,
+    progress: &Progress,
+) -> io::Result<bool> {
+    if progress.cancelled() {
+        return Ok(false);
+    }
+    if depth > 64 {
+        return Err(fail(tr("FTP indirme: klasörler çok derin")));
+    }
+    let children = list_on(ftp, path).map_err(|e| wrap_data(tr("FTP listeleme: {error}"), e, mode))?;
+    std::fs::create_dir_all(local)?;
+    for e in children {
+        if progress.cancelled() {
+            return Ok(false);
+        }
+        // (a name that could step out of the folder or that Windows cannot make is left out, the rest is still downloaded)
+        let Ok(leaf) = safe_leaf_name(&e.name) else {
+            log::warn!("ftp download: left out {:?} in {path}", e.name);
+            continue;
+        };
+        let child_local = local.join(leaf);
+        if e.is_dir() {
+            if e.is_symlink() {
+                // (a folder link is not followed: it can loop or point outside the tree)
+                log::warn!("ftp download: left out linked folder {:?} in {path}", e.name);
+                continue;
+            }
+            if !download_tree_now(ftp, &join(path, leaf), &child_local, depth + 1, mode, progress)? {
+                return Ok(false);
+            }
+        } else if !download_file_on(ftp, &join(path, leaf), &child_local, mode, progress)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// A temporary name beside `local` for a download in progress; renamed to `local` only when the server finished it.
 fn temp_download_path(local: &Path) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     // (a fixed short name: the remote name may already be at the 255-byte file-name limit)
     local.with_file_name(format!(".rfpart-{}-{n}", std::process::id()))
+}
+
+/// Puts the finished download over `local` in one replace, so a failed replace leaves an existing local file untouched.
+fn replace_local_file(tmp: &Path, local: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+        use windows::core::PCWSTR;
+        let (from, to) = (crate::wide::long_path(tmp), crate::wide::long_path(local));
+        unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_REPLACE_EXISTING) }
+            .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, local)
+    }
 }
 
 fn set_data_timeout<T: TlsStream>(stream: &suppaftp::TransferStream<T>) {
@@ -839,40 +1183,61 @@ fn download_into_inner(url: &str, is_dir: bool, dest_dir: &Path, tracker: Option
     let u = parsed(url)?;
     let raw_name = u.path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("ftp");
     let name = safe_leaf_name(raw_name)?.to_string();
-    let mut c = connect(&u).map_err(for_user)?;
     let local = dest_dir.join(&name);
+    let mut lease = SessionConn::acquire(&u).map_err(for_user)?;
+    let mode = lease.mode();
     if is_dir {
-        let mut progress = Progress::new(tracker, 0);
-        let mut plan = DownloadPlan { dirs: Vec::new(), files: Vec::new(), total: 0 };
-        if !plan_download(&mut c.ftp, &u.path, &local, 0, c.mode, &mut progress, &mut plan)? {
-            return Ok(None);
-        }
-        progress.set_total_bytes(plan.total);
-        for dir in &plan.dirs {
-            std::fs::create_dir_all(dir)?;
-        }
-        for (remote, local_file) in &plan.files {
-            if progress.cancelled() {
+        let progress = Progress::new(tracker, 0);
+        if tracker.is_some() {
+            let mut plan = DownloadPlan { dirs: Vec::new(), files: Vec::new(), total: 0 };
+            if !plan_download(lease.ftp(), &u.path, &local, 0, mode, &progress, &mut plan)? {
                 return Ok(None);
             }
-            if !download_file_on(&mut c.ftp, remote, local_file, c.mode, &mut progress)? {
+            progress.set_total_bytes(plan.total);
+            for dir in &plan.dirs {
+                std::fs::create_dir_all(dir)?;
+            }
+            if transfer_workers(plan.files.len(), mode) > 1 {
+                lease.release_now();
+                if !download_files_parallel(&u, &plan, &progress)? {
+                    return Ok(None);
+                }
+            } else {
+                for (remote, local_file) in &plan.files {
+                    if progress.cancelled() {
+                        return Ok(None);
+                    }
+                    if !download_file_on(lease.ftp(), remote, local_file, mode, &progress)? {
+                        return Ok(None);
+                    }
+                }
+                lease.release_now();
+            }
+            progress.finish();
+            Ok(Some(local))
+        } else {
+            let ok = download_tree_now(lease.ftp(), &u.path, &local, 0, mode, &progress)?;
+            if !ok {
                 return Ok(None);
             }
+            lease.release_now();
+            progress.finish();
+            Ok(Some(local))
         }
-        progress.finish();
-        Ok(Some(local))
     } else {
-        let total = c.ftp.size(&u.path).map(|n| n as u64).unwrap_or(0);
-        let mut progress = Progress::new(tracker, total);
-        if !download_file_on(&mut c.ftp, &u.path, &local, c.mode, &mut progress)? {
+        let total = if tracker.is_some() { lease.ftp().size(&u.path).map(|n| n as u64).unwrap_or(0) } else { 0 };
+        let progress = Progress::new(tracker, total);
+        let ok = download_file_on(lease.ftp(), &u.path, &local, mode, &progress)?;
+        if !ok {
             return Ok(None);
         }
+        lease.release_now();
         progress.finish();
         Ok(Some(local))
     }
 }
 
-fn download_file_on<T: TlsStream>(ftp: &mut ImplFtpStream<T>, path: &str, local: &Path, mode: FtpMode, progress: &mut Progress) -> io::Result<bool> {
+fn download_file_on<T: TlsStream>(ftp: &mut ImplFtpStream<T>, path: &str, local: &Path, mode: FtpMode, progress: &Progress) -> io::Result<bool> {
     let leaf = path.rsplit('/').next().unwrap_or("").to_string();
     progress.start_file(&leaf);
     if progress.cancelled() {
@@ -889,78 +1254,226 @@ fn download_file_on<T: TlsStream>(ftp: &mut ImplFtpStream<T>, path: &str, local:
         }
     };
     let mut buf = vec![0u8; CHUNK];
+    let mut counted = 0u64;
     loop {
-        if progress.cancelled() {
-            let _ = ftp.abort(stream);
-            let _ = std::fs::remove_file(&tmp);
-            return Ok(false);
-        }
         let n = match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) => {
                 let _ = ftp.abort(stream);
                 let _ = std::fs::remove_file(&tmp);
+                progress.rewind(counted);
                 return Err(io::Error::other(format!("{}: {e}", tr("FTP indirme"))));
             }
         };
         if let Err(e) = file.write_all(&buf[..n]) {
             let _ = ftp.abort(stream);
             let _ = std::fs::remove_file(&tmp);
+            progress.rewind(counted);
             return Err(e);
         }
+        counted = counted.saturating_add(n as u64);
         if !progress.add(n as u64, &leaf) {
             let _ = ftp.abort(stream);
             let _ = std::fs::remove_file(&tmp);
+            progress.rewind(counted);
             return Ok(false);
         }
     }
     if let Err(e) = stream.finish() {
         let _ = std::fs::remove_file(&tmp);
+        progress.rewind(counted);
         return Err(wrap_data(tr("FTP indirme"), e, mode));
     }
     drop(file);
-    if local.exists() {
-        let _ = std::fs::remove_file(local);
-    }
-    if let Err(e) = std::fs::rename(&tmp, local) {
+    if let Err(e) = replace_local_file(&tmp, local) {
         let _ = std::fs::remove_file(&tmp);
+        progress.rewind(counted);
         return Err(e);
     }
     Ok(true)
 }
 
-fn upload_file_on<T: TlsStream>(ftp: &mut ImplFtpStream<T>, local: &Path, remote: &str, mode: FtpMode, progress: &mut Progress) -> io::Result<bool> {
-    let leaf = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| remote.rsplit('/').next().unwrap_or("").to_string());
-    progress.start_file(&leaf);
+fn transfer_workers(files: usize, mode: FtpMode) -> usize {
+    if mode == FtpMode::Passive && files > 1 {
+        files.clamp(2, MAX_TRANSFER_WORKERS)
+    } else {
+        1
+    }
+}
+
+/// Downloads the planned files over a few passive connections. If a worker fails, everything not yet finished is
+/// tried once more sequentially, so a server that allows only one connection still gets the transfer done.
+fn download_files_parallel(u: &FtpUrl, plan: &DownloadPlan, progress: &Progress) -> io::Result<bool> {
+    let workers = transfer_workers(plan.files.len(), FtpMode::Passive);
+    let next = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let completed: Vec<AtomicBool> = (0..plan.files.len()).map(|_| AtomicBool::new(false)).collect();
+    let first_error = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let next = &next;
+            let aborted = &aborted;
+            let completed = &completed;
+            let files = &plan.files;
+            handles.push(scope.spawn(move || -> io::Result<()> {
+                let mut lease = match SessionConn::acquire(u) {
+                    Ok(lease) => lease,
+                    Err(e) => {
+                        aborted.store(true, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                };
+                loop {
+                    if aborted.load(Ordering::Relaxed) || progress.cancelled() {
+                        aborted.store(true, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= files.len() {
+                        lease.release_now();
+                        return Ok(());
+                    }
+                    let (remote, local) = &files[i];
+                    let mode = lease.mode();
+                    match download_file_on(lease.ftp(), remote, local, mode, progress) {
+                        Ok(true) => completed[i].store(true, Ordering::Relaxed),
+                        Ok(false) => {
+                            aborted.store(true, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            aborted.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                    }
+                }
+            }));
+        }
+        let mut first = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    aborted.store(true, Ordering::Relaxed);
+                    if first.is_none() {
+                        first = Some(e);
+                    }
+                }
+                Err(_) => {
+                    aborted.store(true, Ordering::Relaxed);
+                    if first.is_none() {
+                        first = Some(fail(tr("FTP oturumu iptal edildi")));
+                    }
+                }
+            }
+        }
+        first
+    });
+    if first_error.is_some() && !progress.cancelled() {
+        // (some servers allow only one session or data transfer: finish the rest on one connection)
+        let mut lease = SessionConn::acquire(u).map_err(for_user)?;
+        for (i, (remote, local)) in plan.files.iter().enumerate() {
+            if completed[i].load(Ordering::Relaxed) {
+                continue;
+            }
+            if progress.cancelled() {
+                return Ok(false);
+            }
+            let mode = lease.mode();
+            if !download_file_on(lease.ftp(), remote, local, mode, progress)? {
+                return Ok(false);
+            }
+            completed[i].store(true, Ordering::Relaxed);
+        }
+        lease.release_now();
+    }
     if progress.cancelled() {
         return Ok(false);
     }
+    Ok(completed.iter().all(|done| done.load(Ordering::Relaxed)))
+}
+
+/// A short temporary name in the same remote folder as `remote`; the upload is renamed onto `remote` only on success.
+fn temp_remote_path(remote: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = remote.rsplit_once('/').map_or("/", |(d, _)| if d.is_empty() { "/" } else { d });
+    let name = format!(".rfpart-{}-{n}", std::process::id());
+    if dir == "/" { format!("/{name}") } else { format!("{dir}/{name}") }
+}
+
+fn abort_and_remove_upload<T: TlsStream>(ftp: &mut ImplFtpStream<T>, stream: suppaftp::TransferStream<T>, tmp: &str) {
+    if ftp.abort(stream).is_ok() {
+        let _ = ftp.rm(tmp);
+    }
+}
+
+fn upload_stream_on<T: TlsStream>(
+    ftp: &mut ImplFtpStream<T>,
+    local: &Path,
+    remote: &str,
+    mode: FtpMode,
+    progress: &Progress,
+    leaf: &str,
+) -> io::Result<(bool, u64)> {
     let mut file = std::fs::File::open(local)?;
     let mut stream = ftp.put_with_stream(remote).map_err(|e| wrap_data(tr("FTP yükleme: {error}"), e, mode))?;
     set_data_timeout(&stream);
     let mut buf = vec![0u8; CHUNK];
+    let mut counted = 0u64;
     loop {
-        if progress.cancelled() {
-            let _ = ftp.abort(stream);
-            return Ok(false);
-        }
-        let n = file.read(&mut buf)?;
+        let n = match file.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                abort_and_remove_upload(ftp, stream, remote);
+                progress.rewind(counted);
+                return Err(e);
+            }
+        };
         if n == 0 {
             break;
         }
         if let Err(e) = stream.write_all(&buf[..n]) {
             let msg = format!("{}: {e}", tr("FTP yükleme: {error}").replace("{error}", &e.to_string()));
-            let _ = ftp.abort(stream);
+            abort_and_remove_upload(ftp, stream, remote);
+            progress.rewind(counted);
             return Err(io::Error::other(msg));
         }
-        if !progress.add(n as u64, &leaf) {
-            let _ = ftp.abort(stream);
-            return Ok(false);
+        counted = counted.saturating_add(n as u64);
+        if !progress.add(n as u64, leaf) {
+            abort_and_remove_upload(ftp, stream, remote);
+            progress.rewind(counted);
+            return Ok((false, 0));
         }
     }
-    stream.finish().map_err(|e| wrap_data(tr("FTP yükleme: {error}"), e, mode))?;
-    Ok(true)
+    if let Err(e) = stream.finish() {
+        let _ = ftp.rm(remote);
+        progress.rewind(counted);
+        return Err(wrap_data(tr("FTP yükleme: {error}"), e, mode));
+    }
+    Ok((true, counted))
+}
+
+fn upload_file_on<T: TlsStream>(ftp: &mut ImplFtpStream<T>, local: &Path, remote: &str, mode: FtpMode, progress: &Progress) -> io::Result<bool> {
+    let leaf = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| remote.rsplit('/').next().unwrap_or("").to_string());
+    progress.start_file(&leaf);
+    if progress.cancelled() {
+        return Ok(false);
+    }
+    let tmp = temp_remote_path(remote);
+    let (ok, counted) = upload_stream_on(ftp, local, &tmp, mode, progress, &leaf)?;
+    if !ok {
+        return Ok(false);
+    }
+    if ftp.rename(tmp.as_str(), remote).is_ok() {
+        return Ok(true);
+    }
+    // (some servers refuse RNTO over an existing name or lack rename; upload straight to the final name instead)
+    progress.rewind(counted);
+    let _ = ftp.rm(&tmp);
+    let (ok, _) = upload_stream_on(ftp, local, remote, mode, progress, &leaf)?;
+    Ok(ok)
 }
 
 fn local_tree_size(path: &Path) -> io::Result<u64> {
@@ -982,8 +1495,8 @@ fn local_tree_size(path: &Path) -> io::Result<u64> {
 /// Uploads the local file or folder `local` into the remote directory `dir_url` (a folder with all it holds; one that is already
 /// there is written into).
 pub fn upload_tree(local: &Path, dir_url: &str) -> io::Result<()> {
-    let mut progress = Progress::new(None, local_tree_size(local).unwrap_or(0));
-    upload_tree_inner(local, dir_url, None, &mut progress).map(|_| ())
+    let progress = Progress::new(None, 0);
+    upload_tree_inner(local, dir_url, None, &progress).map(|_| ())
 }
 
 /// [`upload_tree`] with the Status Center's progress and cancel; `false` when the user cancelled.
@@ -991,72 +1504,194 @@ pub fn upload_tree_tracked(local: &Path, dir_url: &str, tracker: &Tracker) -> io
     if tracker.cancel.load(Ordering::Relaxed) {
         return Ok(false);
     }
-    let mut progress = Progress::new(Some(tracker), local_tree_size(local).unwrap_or(0));
-    let ok = upload_tree_inner(local, dir_url, Some(tracker), &mut progress)?;
+    let progress = Progress::new(Some(tracker), local_tree_size(local).unwrap_or(0));
+    let ok = upload_tree_inner(local, dir_url, Some(tracker), &progress)?;
     if ok {
         progress.finish();
     }
     Ok(ok)
 }
 
-fn upload_tree_inner(local: &Path, dir_url: &str, tracker: Option<&Tracker>, progress: &mut Progress) -> io::Result<bool> {
-    if std::fs::symlink_metadata(local).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(fail(tr("cannot upload a symbolic link")));
-    }
-    let u = parsed(dir_url)?;
-    let mut c = connect(&u).map_err(for_user)?;
-    let ok = upload_tree_on(&mut c.ftp, local, &u.path, c.mode, tracker, progress)?;
-    Ok(ok)
+struct UploadPlan {
+    /// (folder to make, its parent folder on the server)
+    dirs: Vec<(String, String)>,
+    /// (local file, its path on the server)
+    files: Vec<(PathBuf, String)>,
 }
 
-fn upload_tree_on<T: TlsStream>(
-    ftp: &mut ImplFtpStream<T>,
-    local: &Path,
-    remote_dir: &str,
-    mode: FtpMode,
-    tracker: Option<&Tracker>,
-    progress: &mut Progress,
-) -> io::Result<bool> {
-    if tracker.is_some_and(|t| t.cancel.load(Ordering::Relaxed)) || progress.cancelled() {
-        return Ok(false);
-    }
+fn plan_upload(local: &Path, remote_dir: &str, plan: &mut UploadPlan) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(local)?;
     if meta.file_type().is_symlink() {
         // (a link is not followed: a folder link can loop, and its target is not inside the tree)
         log::debug!("ftp upload: left out symlink {}", local.display());
-        return Ok(true);
-    }
-    if !meta.is_dir() {
-        let name = local.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, tr("dosya adı yok")))?;
-        return upload_file_on(ftp, local, &join(remote_dir, &name.to_string_lossy()), mode, progress);
+        return Ok(());
     }
     let name = local.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, tr("dosya adı yok")))?;
-    let inner = join(remote_dir, &name.to_string_lossy());
-    if let Err(e) = ftp.mkdir(&inner) {
+    let remote = join(remote_dir, &name.to_string_lossy());
+    if !meta.is_dir() {
+        plan.files.push((local.to_path_buf(), remote));
+        return Ok(());
+    }
+    plan.dirs.push((remote.clone(), remote_dir.to_string()));
+    for e in std::fs::read_dir(local)? {
+        plan_upload(&e?.path(), &remote, plan)?;
+    }
+    Ok(())
+}
+
+fn ensure_remote_dir<T: TlsStream>(ftp: &mut ImplFtpStream<T>, dir: &str, parent: &str, mode: FtpMode) -> io::Result<()> {
+    if let Err(e) = ftp.mkdir(dir) {
         // (already there is fine: written into; anything else must not let an empty folder count as uploaded)
-        if ftp.cwd(&inner).is_err() {
+        if ftp.cwd(dir).is_err() {
             return Err(wrap_data(tr("FTP klasör oluşturma"), e, mode));
         }
-        let _ = ftp.cwd(remote_dir);
+        let _ = ftp.cwd(parent);
     }
-    for e in std::fs::read_dir(local)? {
-        if !upload_tree_on(ftp, &e?.path(), &inner, mode, tracker, progress)? {
+    Ok(())
+}
+
+fn upload_files_parallel(u: &FtpUrl, plan: &UploadPlan, progress: &Progress) -> io::Result<bool> {
+    let workers = transfer_workers(plan.files.len(), FtpMode::Passive);
+    let next = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let completed: Vec<AtomicBool> = (0..plan.files.len()).map(|_| AtomicBool::new(false)).collect();
+    let first_error = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let next = &next;
+            let aborted = &aborted;
+            let completed = &completed;
+            let files = &plan.files;
+            handles.push(scope.spawn(move || -> io::Result<()> {
+                let mut lease = match SessionConn::acquire(u) {
+                    Ok(lease) => lease,
+                    Err(e) => {
+                        aborted.store(true, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                };
+                loop {
+                    if aborted.load(Ordering::Relaxed) || progress.cancelled() {
+                        aborted.store(true, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= files.len() {
+                        lease.release_now();
+                        return Ok(());
+                    }
+                    let (local, remote) = &files[i];
+                    let mode = lease.mode();
+                    match upload_file_on(lease.ftp(), local, remote, mode, progress) {
+                        Ok(true) => completed[i].store(true, Ordering::Relaxed),
+                        Ok(false) => {
+                            aborted.store(true, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            aborted.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                    }
+                }
+            }));
+        }
+        let mut first = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    aborted.store(true, Ordering::Relaxed);
+                    if first.is_none() {
+                        first = Some(e);
+                    }
+                }
+                Err(_) => {
+                    aborted.store(true, Ordering::Relaxed);
+                    if first.is_none() {
+                        first = Some(fail(tr("FTP oturumu iptal edildi")));
+                    }
+                }
+            }
+        }
+        first
+    });
+    if first_error.is_some() && !progress.cancelled() {
+        // (some servers allow only one session or data transfer: finish the rest on one connection)
+        let mut lease = SessionConn::acquire(u).map_err(for_user)?;
+        for (i, (local, remote)) in plan.files.iter().enumerate() {
+            if completed[i].load(Ordering::Relaxed) {
+                continue;
+            }
+            if progress.cancelled() {
+                return Ok(false);
+            }
+            let mode = lease.mode();
+            if !upload_file_on(lease.ftp(), local, remote, mode, progress)? {
+                return Ok(false);
+            }
+            completed[i].store(true, Ordering::Relaxed);
+        }
+        lease.release_now();
+    }
+    if progress.cancelled() {
+        return Ok(false);
+    }
+    Ok(completed.iter().all(|done| done.load(Ordering::Relaxed)))
+}
+
+fn upload_tree_inner(local: &Path, dir_url: &str, tracker: Option<&Tracker>, progress: &Progress) -> io::Result<bool> {
+    if tracker.is_some_and(|t| t.cancel.load(Ordering::Relaxed)) || progress.cancelled() {
+        return Ok(false);
+    }
+    if std::fs::symlink_metadata(local).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(fail(tr("cannot upload a symbolic link")));
+    }
+    let u = parsed(dir_url)?;
+    let mut plan = UploadPlan { dirs: Vec::new(), files: Vec::new() };
+    plan_upload(local, &u.path, &mut plan)?;
+    if tracker.is_some_and(|t| t.cancel.load(Ordering::Relaxed)) || progress.cancelled() {
+        return Ok(false);
+    }
+    let mut lease = SessionConn::acquire(&u).map_err(for_user)?;
+    let mode = lease.mode();
+    for (dir, parent) in &plan.dirs {
+        if progress.cancelled() {
+            return Ok(false);
+        }
+        ensure_remote_dir(lease.ftp(), dir, parent, mode)?;
+    }
+    if plan.files.is_empty() {
+        lease.release_now();
+        return Ok(true);
+    }
+    if transfer_workers(plan.files.len(), mode) > 1 {
+        lease.release_now();
+        return upload_files_parallel(&u, &plan, progress);
+    }
+    for (local_file, remote) in &plan.files {
+        if progress.cancelled() {
+            return Ok(false);
+        }
+        if !upload_file_on(lease.ftp(), local_file, remote, mode, progress)? {
             return Ok(false);
         }
     }
+    lease.release_now();
     Ok(true)
 }
 
 /// Downloads `url` (a file) to `dest`.
 pub fn download(url: &str, dest: &Path) -> io::Result<()> {
     let u = parsed(url)?;
-    let mut c = connect(&u).map_err(for_user)?;
-    let total = c.ftp.size(&u.path).map(|n| n as u64).unwrap_or(0);
-    let mut progress = Progress::new(None, total);
-    let ok = download_file_on(&mut c.ftp, &u.path, dest, c.mode, &mut progress)?;
+    let mut lease = SessionConn::acquire(&u).map_err(for_user)?;
+    let progress = Progress::new(None, 0);
+    let mode = lease.mode();
+    let ok = download_file_on(lease.ftp(), &u.path, dest, mode, &progress)?;
     if !ok {
         return Err(fail(tr("FTP oturumu iptal edildi")));
     }
+    lease.release_now();
     progress.finish();
     Ok(())
 }
@@ -1068,13 +1703,14 @@ pub fn upload(local: &Path, dir_url: &str) -> io::Result<()> {
     }
     let u = parsed(dir_url)?;
     let name = local.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, tr("dosya adı yok")))?;
-    let mut c = connect(&u).map_err(for_user)?;
-    let total = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
-    let mut progress = Progress::new(None, total);
-    let ok = upload_file_on(&mut c.ftp, local, &join(&u.path, &name.to_string_lossy()), c.mode, &mut progress)?;
+    let mut lease = SessionConn::acquire(&u).map_err(for_user)?;
+    let progress = Progress::new(None, 0);
+    let mode = lease.mode();
+    let ok = upload_file_on(lease.ftp(), local, &join(&u.path, &name.to_string_lossy()), mode, &progress)?;
     if !ok {
         return Err(fail(tr("FTP oturumu iptal edildi")));
     }
+    lease.release_now();
     progress.finish();
     Ok(())
 }
@@ -1084,7 +1720,7 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
     fn a_child_address_has_slashes_whatever_the_folder_had() {
@@ -1175,6 +1811,22 @@ mod tests {
     }
 
     #[test]
+    fn progress_rewind_never_moves_the_bar_backwards() {
+        let log = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+        let log2 = log.clone();
+        let tracker = Tracker::new(Box::new(move |total, done, _| log2.lock().unwrap().push((total, done))), Arc::new(AtomicBool::new(false)));
+        let progress = Progress::new(Some(&tracker), 100);
+        progress.add(50, "a.txt");
+        progress.rewind(50);
+        progress.report(Some("b.txt"), true);
+        progress.add(25, "b.txt");
+        progress.finish();
+        let seen = log.lock().unwrap().clone();
+        assert!(seen.windows(2).all(|w| w[1].0 >= w[0].0 && w[1].1 >= w[0].1), "progress must not go backwards: {seen:?}");
+        assert_eq!(tracker.bytes.get(), (100, 100));
+    }
+
+    #[test]
     fn active_mode_errors_name_the_firewall_and_passive_mode() {
         let e = FtpError::ConnectionError(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
         let active = wrap_data("FTP listeleme: {error}", e, FtpMode::Active).to_string();
@@ -1205,10 +1857,21 @@ mod tests {
         dirs: Vec<String>,
     }
 
+    #[derive(Default)]
+    struct MockStats {
+        connections: AtomicUsize,
+        logins: AtomicUsize,
+        size_cmds: AtomicUsize,
+        dele_cmds: AtomicUsize,
+        close_once: AtomicBool,
+        reject_rename: AtomicBool,
+    }
+
     struct MockServer {
         addr: SocketAddr,
         stop: Arc<AtomicBool>,
         join: Option<std::thread::JoinHandle<()>>,
+        stats: Arc<MockStats>,
     }
 
     impl Drop for MockServer {
@@ -1217,6 +1880,7 @@ mod tests {
             if let Some(j) = self.join.take() {
                 let _ = j.join();
             }
+            invalidate_pool();
         }
     }
 
@@ -1249,13 +1913,21 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
+        let stats = Arc::new(MockStats::default());
+        let stats2 = stats.clone();
         let fs = Arc::new(Mutex::new(MockFs {
             files: HashMap::from([
                 ("/readme.txt".to_string(), b"hello world".to_vec()),
                 ("/docs/a.txt".to_string(), b"alpha".to_vec()),
                 ("/slow.bin".to_string(), vec![1u8; 200 * 1024]),
+                ("/many/one.txt".to_string(), b"one".to_vec()),
+                ("/many/two.txt".to_string(), b"two".to_vec()),
+                ("/many/three.txt".to_string(), b"three".to_vec()),
+                ("/many/four.txt".to_string(), b"four".to_vec()),
+                ("/cancel/fast.txt".to_string(), b"fast".to_vec()),
+                ("/cancel/slow.bin".to_string(), vec![2u8; 200 * 1024]),
             ]),
-            dirs: vec!["/".to_string(), "/docs".to_string(), "/docs/sub".to_string()],
+            dirs: vec!["/".to_string(), "/docs".to_string(), "/docs/sub".to_string(), "/many".to_string(), "/cancel".to_string()],
         }));
         let fs2 = fs.clone();
         let join = std::thread::spawn(move || {
@@ -1265,14 +1937,16 @@ mod tests {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                        handle_session(stream, fs2.clone(), auth);
+                        let fs = fs2.clone();
+                        let stats = stats2.clone();
+                        std::thread::spawn(move || handle_session(stream, fs, auth, stats));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
                     Err(_) => break,
                 }
             }
         });
-        MockServer { addr, stop, join: Some(join) }
+        MockServer { addr, stop, join: Some(join), stats }
     }
 
     fn send(stream: &mut TcpStream, line: &str) {
@@ -1295,7 +1969,8 @@ mod tests {
         out
     }
 
-    fn handle_session(mut stream: TcpStream, fs: Arc<Mutex<MockFs>>, auth: Option<(&'static str, &'static str)>) {
+    fn handle_session(mut stream: TcpStream, fs: Arc<Mutex<MockFs>>, auth: Option<(&'static str, &'static str)>, stats: Arc<MockStats>) {
+        stats.connections.fetch_add(1, Ordering::Relaxed);
         send(&mut stream, "220 mock ftp ready");
         let reader_stream = match stream.try_clone() {
             Ok(s) => s,
@@ -1328,6 +2003,9 @@ mod tests {
                         None => user == "anonymous" && arg == "anonymous@",
                     };
                     authed = ok;
+                    if ok {
+                        stats.logins.fetch_add(1, Ordering::Relaxed);
+                    }
                     send(&mut stream, if ok { "230 logged in" } else { "530 login incorrect" });
                 }
                 "QUIT" => {
@@ -1338,6 +2016,7 @@ mod tests {
                 "NOOP" => send(&mut stream, "200 ok"),
                 "ABOR" => send(&mut stream, "226 abort successful"),
                 "SIZE" => {
+                    stats.size_cmds.fetch_add(1, Ordering::Relaxed);
                     let target = norm(&cwd, arg);
                     match fs.lock().unwrap().files.get(&target).map(|d| d.len()) {
                         Some(n) => send(&mut stream, &format!("213 {n}")),
@@ -1405,6 +2084,9 @@ mod tests {
                         let _ = data.write_all(body.as_bytes());
                     }
                     send(&mut stream, "226 transfer complete");
+                    if stats.close_once.swap(false, Ordering::Relaxed) {
+                        break;
+                    }
                 }
                 "RETR" => {
                     let target = norm(&cwd, arg);
@@ -1413,7 +2095,7 @@ mod tests {
                         Some(bytes) => {
                             send(&mut stream, "150 opening data connection");
                             if let Some(mut d) = open_data(&mut pasv, &mut active) {
-                                if target == "/slow.bin" {
+                                if target == "/slow.bin" || target == "/cancel/slow.bin" {
                                     // a trickle so a tracked download can be cancelled halfway
                                     for chunk in bytes.chunks(1024) {
                                         if d.write_all(chunk).is_err() {
@@ -1435,7 +2117,20 @@ mod tests {
                     send(&mut stream, "150 opening data connection");
                     let mut bytes = Vec::new();
                     if let Some(mut d) = open_data(&mut pasv, &mut active) {
-                        let _ = d.read_to_end(&mut bytes);
+                        if target.starts_with("/slow/") {
+                            let mut chunk = [0u8; 1024];
+                            loop {
+                                match d.read(&mut chunk) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        bytes.extend_from_slice(&chunk[..n]);
+                                        std::thread::sleep(Duration::from_millis(1));
+                                    }
+                                }
+                            }
+                        } else {
+                            let _ = d.read_to_end(&mut bytes);
+                        }
                     }
                     fs.lock().unwrap().files.insert(target, bytes);
                     send(&mut stream, "226 transfer complete");
@@ -1451,6 +2146,7 @@ mod tests {
                     send(&mut stream, "250 removed");
                 }
                 "DELE" => {
+                    stats.dele_cmds.fetch_add(1, Ordering::Relaxed);
                     let target = norm(&cwd, arg);
                     let removed = fs.lock().unwrap().files.remove(&target).is_some();
                     send(&mut stream, if removed { "250 deleted" } else { "550 no such file" });
@@ -1461,6 +2157,11 @@ mod tests {
                     send(&mut stream, "350 ready for RNTO");
                 }
                 "RNTO" => {
+                    if stats.reject_rename.load(Ordering::Relaxed) {
+                        rename_from = None;
+                        send(&mut stream, "550 rename failed");
+                        continue;
+                    }
                     let to = norm(&cwd, arg);
                     if let Some(from) = rename_from.take() {
                         let mut fs = fs.lock().unwrap();
@@ -1535,7 +2236,191 @@ mod tests {
         let after = list(&format!("{url}tree/inner")).expect("listed uploaded tree");
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].name.to_string(), "x.bin");
+        assert_eq!(srv.stats.size_cmds.load(Ordering::Relaxed), 0, "untracked transfers need no SIZE probe");
 
+        let _ = std::fs::remove_dir_all(&tmp);
+        set_sites(Vec::new());
+    }
+
+    #[test]
+    fn repeated_listings_reuse_a_connection_and_a_settings_change_drops_it() {
+        let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_sites(Vec::new());
+        let srv = mock_server(None);
+        let url = format!("ftp://127.0.0.1:{}/", srv.addr.port());
+        assert!(!list(&url).expect("first list").is_empty());
+        assert!(!list(&url).expect("second list").is_empty());
+        assert_eq!(srv.stats.connections.load(Ordering::Relaxed), 1);
+        assert_eq!(srv.stats.logins.load(Ordering::Relaxed), 1);
+        set_sites(Vec::new());
+        assert!(!list(&url).expect("list after settings change").is_empty());
+        assert_eq!(srv.stats.connections.load(Ordering::Relaxed), 2);
+        assert_eq!(srv.stats.logins.load(Ordering::Relaxed), 2);
+        set_sites(Vec::new());
+    }
+
+    #[test]
+    fn a_stale_idle_session_reconnects_and_a_delete_runs_once() {
+        let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_sites(Vec::new());
+        let srv = mock_server(None);
+        let url = format!("ftp://127.0.0.1:{}/", srv.addr.port());
+        assert!(!list(&url).expect("first list").is_empty());
+        srv.stats.close_once.store(true, Ordering::Relaxed);
+        assert!(!list(&url).expect("list that leaves the pooled session closed").is_empty());
+        assert!(!list(&url).expect("list after the server closed the idle session").is_empty());
+        assert_eq!(srv.stats.connections.load(Ordering::Relaxed), 2);
+
+        srv.stats.close_once.store(true, Ordering::Relaxed);
+        assert!(!list(&url).expect("list before the delete").is_empty());
+        delete(&format!("{url}readme.txt"), false).expect("delete after reconnect");
+        assert_eq!(srv.stats.connections.load(Ordering::Relaxed), 3);
+        assert_eq!(srv.stats.dele_cmds.load(Ordering::Relaxed), 1, "the delete reached the server once");
+        set_sites(Vec::new());
+    }
+
+    #[test]
+    fn tracked_single_download_asks_for_size_but_untracked_does_not() {
+        let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_sites(Vec::new());
+        let srv = mock_server(None);
+        let url = format!("ftp://127.0.0.1:{}/", srv.addr.port());
+        let tmp = std::env::temp_dir().join(format!("rf-ftp-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        download(&format!("{url}readme.txt"), &tmp.join("plain.txt")).expect("untracked download");
+        assert_eq!(srv.stats.size_cmds.load(Ordering::Relaxed), 0);
+        std::fs::write(tmp.join("readme.txt"), b"old local file").unwrap();
+        let tracker = Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false)));
+        let made = download_into_tracked(&format!("{url}readme.txt"), false, &tmp, &tracker).expect("tracked download").expect("not cancelled");
+        assert_eq!(std::fs::read(made).unwrap(), b"hello world", "an existing local file is replaced");
+        assert_eq!(srv.stats.size_cmds.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+        set_sites(Vec::new());
+    }
+
+    #[test]
+    fn parallel_folder_transfers_keep_progress_monotonic_and_work() {
+        let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_sites(Vec::new());
+        let srv = mock_server(None);
+        let url = format!("ftp://127.0.0.1:{}/", srv.addr.port());
+        let tmp = std::env::temp_dir().join(format!("rf-ftp-parallel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let log = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+        let log2 = log.clone();
+        let tracker = Tracker::new(Box::new(move |total, done, _| log2.lock().unwrap().push((total, done))), Arc::new(AtomicBool::new(false)));
+        let made = download_into_tracked(&format!("{url}many"), true, &tmp, &tracker).expect("parallel download").expect("not cancelled");
+        for (name, body) in [("one.txt", b"one".as_slice()), ("two.txt", b"two"), ("three.txt", b"three"), ("four.txt", b"four")] {
+            assert_eq!(std::fs::read(made.join(name)).unwrap(), body);
+        }
+        let (done, total) = tracker.bytes.get();
+        assert_eq!((done, total), (15, 15));
+        let seen = log.lock().unwrap().clone();
+        assert!(seen.windows(2).all(|w| w[1].0 >= w[0].0 && w[1].1 >= w[0].1), "progress must not go backwards: {seen:?}");
+        assert!(srv.stats.connections.load(Ordering::Relaxed) >= 2, "the folder uses more than one connection");
+
+        let tree = tmp.join("upmany");
+        std::fs::create_dir_all(&tree).unwrap();
+        for i in 0..4 {
+            std::fs::write(tree.join(format!("u{i}.txt")), vec![b'x'; 32 * 1024]).unwrap();
+        }
+        let upload_tracker = Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false)));
+        assert!(upload_tree_tracked(&tree, &url, &upload_tracker).expect("parallel upload"));
+        assert_eq!(upload_tracker.bytes.get(), (4 * 32 * 1024, 4 * 32 * 1024));
+        let uploaded = list(&format!("{url}upmany")).expect("uploaded folder");
+        assert_eq!(uploaded.len(), 4);
+        let _ = std::fs::remove_dir_all(&tmp);
+        set_sites(Vec::new());
+    }
+
+    #[test]
+    fn cancelled_upload_leaves_no_partial_or_temporary_remote_file() {
+        let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_sites(Vec::new());
+        let srv = mock_server(None);
+        let url = format!("ftp://127.0.0.1:{}/", srv.addr.port());
+        make_dir(&url, "slow").expect("make slow dir");
+        let tmp = std::env::temp_dir().join(format!("rf-ftp-upload-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let local = tmp.join("big.bin");
+        std::fs::write(&local, vec![9u8; 1024 * 1024]).unwrap();
+        let cancel_now = Arc::new(AtomicBool::new(false));
+        let flag = cancel_now.clone();
+        let mid = Tracker::new(
+            Box::new(move |_, done, _| {
+                if done > 0 {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }),
+            cancel_now,
+        );
+        let ok = upload_tree_tracked(&local, &format!("{url}slow"), &mid);
+        assert!(!ok.unwrap_or(true), "the upload was cancelled");
+        let left = list(&format!("{url}slow")).expect("list slow folder");
+        let names: Vec<String> = left.iter().map(|e| e.name.to_string()).collect();
+        assert!(names.is_empty(), "no final or temporary remote file should remain: {names:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+        set_sites(Vec::new());
+    }
+
+    #[test]
+    fn upload_replaces_existing_file_and_falls_back_when_rename_is_rejected() {
+        let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_sites(Vec::new());
+        let srv = mock_server(None);
+        let url = format!("ftp://127.0.0.1:{}/", srv.addr.port());
+        let tmp = std::env::temp_dir().join(format!("rf-ftp-upload-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let local = tmp.join("readme.txt");
+        std::fs::write(&local, b"first").unwrap();
+        upload(&local, &url).expect("replace existing remote file");
+        download(&format!("{url}readme.txt"), &tmp.join("first.txt")).expect("download replaced file");
+        assert_eq!(std::fs::read(tmp.join("first.txt")).unwrap(), b"first");
+        let entries = list(&url).expect("list after replace");
+        assert!(entries.iter().all(|e| !e.name.starts_with(".rfpart")), "no temporary remote file remains");
+
+        srv.stats.reject_rename.store(true, Ordering::Relaxed);
+        std::fs::write(&local, b"second").unwrap();
+        upload(&local, &url).expect("upload falls back to direct STOR when rename is rejected");
+        srv.stats.reject_rename.store(false, Ordering::Relaxed);
+        download(&format!("{url}readme.txt"), &tmp.join("second.txt")).expect("download fallback result");
+        assert_eq!(std::fs::read(tmp.join("second.txt")).unwrap(), b"second");
+        let entries = list(&url).expect("list after fallback");
+        assert!(entries.iter().all(|e| !e.name.starts_with(".rfpart")), "no temporary remote file remains after fallback");
+        let _ = std::fs::remove_dir_all(&tmp);
+        set_sites(Vec::new());
+    }
+
+    #[test]
+    fn parallel_folder_download_can_be_cancelled() {
+        let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_sites(Vec::new());
+        let srv = mock_server(None);
+        let url = format!("ftp://127.0.0.1:{}/", srv.addr.port());
+        let tmp = std::env::temp_dir().join(format!("rf-ftp-parallel-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cancel_now = Arc::new(AtomicBool::new(false));
+        let flag = cancel_now.clone();
+        let mid = Tracker::new(
+            Box::new(move |_, done, _| {
+                if done > 0 {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }),
+            cancel_now,
+        );
+        let result = download_into_tracked(&format!("{url}cancel"), true, &tmp, &mid).expect("cancelled folder");
+        assert!(result.is_none());
+        assert!(!tmp.join("cancel/slow.bin").exists(), "the slow file is removed, not left partial");
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.join("cancel"))
+            .map(|dir| dir.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with(".rfpart")).collect())
+            .unwrap_or_default();
+        assert!(leftovers.is_empty(), "no temporary download files remain: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&tmp);
         set_sites(Vec::new());
     }
@@ -1555,6 +2440,8 @@ mod tests {
         }]);
         let entries = list(&format!("ftp://127.0.0.1:{port}/")).expect("active list");
         assert!(entries.iter().any(|e| e.name.as_ref() == "readme.txt"));
+        assert!(!list(&format!("ftp://127.0.0.1:{port}/")).expect("second active list").is_empty());
+        assert_eq!(srv.stats.connections.load(Ordering::Relaxed), 2, "active mode is not pooled");
         set_sites(Vec::new());
     }
 
@@ -1577,6 +2464,7 @@ mod tests {
         assert_eq!(tracker.bytes.get(), (200_000, 200_000));
         let dest = download_into_tracked(&format!("{url}up.bin"), false, &tmp, &tracker).expect("download").expect("not cancelled");
         assert_eq!(std::fs::read(&dest).unwrap(), vec![7u8; 200_000]);
+        assert_eq!(srv.stats.size_cmds.load(Ordering::Relaxed), 1);
         assert!(delete_tracked(&format!("{url}up.bin"), false, &tracker).expect("delete"));
         // cancelled before it starts: nothing runs and the operations say so
         let cancelled = Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(true)));
@@ -1626,8 +2514,10 @@ mod tests {
         set_password(&target, "secret".into());
         assert!(!list(&url).expect("list with the right password").is_empty());
         assert!(session_passwords().lock().unwrap().get(&target).is_some(), "the session keeps it for the next operation");
+        let before = srv.stats.connections.load(Ordering::Relaxed);
         assert!(!list(&url).expect("second list").is_empty());
-        session_passwords().lock().unwrap().remove(&target);
+        assert_eq!(srv.stats.connections.load(Ordering::Relaxed), before, "the second list reuses the logged-in connection");
+        forget_session_password(&target);
     }
 }
 

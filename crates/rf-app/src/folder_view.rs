@@ -10318,6 +10318,9 @@ impl FolderView {
                 })
                 .hint("Ctrl+N"),
             );
+            items.push(Item::action(t!("Add FTP server…"), MenuIcon::Lucide(L::Plus), move |window, cx| {
+                window.dispatch_action(Box::new(crate::actions::AddFtpServer), cx);
+            }));
         }
 
         const SECTIONS: [(&str, &str); 6] = [
