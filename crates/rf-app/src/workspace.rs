@@ -3569,7 +3569,7 @@ impl Workspace {
         };
         // (the terminal commands are offered only where a terminal can start)
         let terminal = self.active_tab().read(cx).location().path().is_some_and(crate::ctx_menu::can_open_terminal);
-        let pal = cx.new(|cx| CommandPalette::new(mode, folders, tabs, terminal, window, cx));
+        let pal = cx.new(|cx| CommandPalette::new(mode, folders, tabs, terminal, self.images.clone(), window, cx));
         self._palette_sub = Some(cx.subscribe_in(&pal, window, |this, _, ev: &PaletteEvent, window, cx| {
             this.palette = None;
             this._palette_sub = None;

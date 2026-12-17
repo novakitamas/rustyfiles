@@ -57,7 +57,7 @@ pub struct SearchStats {
 /// the dot), so "IŞIK", "ışık" and "Işık" find each other, as Windows' own comparison does.
 /// The other Turkish letters count as their plain ones too (ş = s, ğ = g, ü = u, ö = o, ç = c,
 /// and the circumflexed â î û): "sarki" finds "Şarkı", as people type on a keyboard without them.
-fn fold(s: &str) -> Vec<char> {
+pub(crate) fn fold(s: &str) -> Vec<char> {
     s.to_lowercase()
         .chars()
         .filter(|&c| c != '\u{307}')
@@ -112,7 +112,7 @@ impl Matcher {
 }
 
 /// `*` = any run (including empty), `?` = exactly one char. Iterative with backtracking.
-fn glob_match(p: &[char], n: &[char]) -> bool {
+pub(crate) fn glob_match(p: &[char], n: &[char]) -> bool {
     let (mut pi, mut ni) = (0, 0);
     let (mut star, mut mark) = (usize::MAX, 0);
     while ni < n.len() {

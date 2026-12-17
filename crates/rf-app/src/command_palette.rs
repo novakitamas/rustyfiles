@@ -256,6 +256,12 @@ pub struct CommandPalette {
     /// The list's scroll place (the tab search and file search can be longer than what shows).
     scroll: ScrollHandle,
     search: SearchState,
+    images: Entity<crate::image_cache::ImageCache>,
+    /// The search modal's preview pane, created the first time Ctrl+Space asks for it.
+    preview: Option<Entity<crate::preview::Preview>>,
+    preview_open: bool,
+    /// Discards a background stat for a preview target the selection has already left.
+    preview_generation: u64,
     _sub: Subscription,
 }
 
@@ -285,6 +291,14 @@ fn search_query_text(raw: &str) -> &str {
         }
     }
     raw.trim()
+}
+
+/// Ctrl+Space in the search modal toggles the preview pane (plain Space stays the text input's).
+fn is_preview_shortcut(keystroke: &Keystroke) -> bool {
+    keystroke.key == "space"
+        && keystroke.modifiers.control
+        && !keystroke.modifiers.alt
+        && !keystroke.modifiers.shift
 }
 
 /// How well `label` matches the lowercase query `q`: a substring (earlier is better), else its letters in order (fewer gaps is
@@ -383,7 +397,15 @@ fn filter(mode: PaletteMode, cmds: &[Cmd], folders: &[crate::folder_history::Vis
 
 impl CommandPalette {
     /// `folders`: the remembered folders, most recent first (`folder_history::snapshot`); unused when the mode lists none.
-    pub fn new(mode: PaletteMode, folders: Vec<crate::folder_history::Visit>, tabs: Vec<TabEntry>, terminal: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        mode: PaletteMode,
+        folders: Vec<crate::folder_history::Visit>,
+        tabs: Vec<TabEntry>,
+        terminal: bool,
+        images: Entity<crate::image_cache::ImageCache>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let hint = match mode {
             PaletteMode::Commands { .. } => crate::t!("Komut ara veya yol yaz…"),
             PaletteMode::Folders => crate::t!("Geçmiş klasörlerde ara…"),
@@ -421,6 +443,10 @@ impl CommandPalette {
             selected: 0,
             scroll: ScrollHandle::new(),
             search: SearchState::default(),
+            images,
+            preview: None,
+            preview_open: false,
+            preview_generation: 0,
             _sub: sub,
         };
         this.refilter(cx);
@@ -480,6 +506,9 @@ impl CommandPalette {
         self.selected = 0;
         self.scroll.set_offset(point(px(0.), px(0.)));
         if blank {
+            if self.preview_open {
+                self.clear_preview_target(cx);
+            }
             cx.notify();
             return;
         }
@@ -514,6 +543,112 @@ impl CommandPalette {
         self.filtered = (0..self.search.hits.len()).map(Row::Search).collect();
         self.selected = 0;
         self.scroll.set_offset(point(px(0.), px(0.)));
+        if self.preview_open {
+            self.refresh_preview(cx);
+        }
+        cx.notify();
+    }
+
+    /// The hit the keyboard is standing on in Search mode (also respecting the optional path row).
+    fn selected_search_hit(&self) -> Option<&rf_win::search_engine::SearchHit> {
+        let mut ix = self.selected;
+        if self.path.is_some() {
+            if ix == 0 {
+                return None;
+            }
+            ix -= 1;
+        }
+        match self.filtered.get(ix) {
+            Some(Row::Search(hi)) => self.search.hits.get(*hi),
+            _ => None,
+        }
+    }
+
+    fn ensure_preview(&mut self, cx: &mut Context<Self>) -> Entity<crate::preview::Preview> {
+        if self.preview.is_none() {
+            let images = self.images.clone();
+            self.preview = Some(cx.new(|cx| crate::preview::Preview::new(images, cx)));
+        }
+        self.preview.clone().expect("preview was just created")
+    }
+
+    fn clear_preview_target(&mut self, cx: &mut Context<Self>) {
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let occluded = !self.preview_open;
+        if let Some(pv) = self.preview.clone() {
+            pv.update(cx, |pv, cx| {
+                pv.set_target(None, cx);
+                pv.set_occluded(occluded);
+            });
+        }
+    }
+
+    /// Shows the selected search hit in the preview pane: its Entry is read off the UI thread; until that arrives a
+    /// minimal Entry (name/kind) lets the pane draw the icon and name at once.
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.preview_open || self.mode != PaletteMode::Search {
+            return;
+        }
+        let Some((path, name, is_dir)) = self.selected_search_hit().map(|h| (h.path.clone(), h.name.clone(), h.is_dir)) else {
+            self.clear_preview_target(cx);
+            return;
+        };
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let generation = self.preview_generation;
+        let pv = self.ensure_preview(cx);
+        let fallback = rf_core::Entry::new(
+            &name,
+            if is_dir { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File },
+            0,
+            0,
+            0,
+            if is_dir { rf_core::attrs::DIRECTORY } else { 0 },
+        );
+        pv.update(cx, |pv, cx| {
+            pv.set_occluded(false);
+            pv.set_target(Some((path.clone(), fallback)), cx);
+        });
+        let stat_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let stat_target = stat_path.clone();
+            let entry = cx
+                .background_spawn(async move {
+                    let dir = stat_target.parent()?.to_path_buf();
+                    let name = stat_target.file_name()?.to_string_lossy().into_owned();
+                    rf_win::stat_entry(&dir, &name).ok().flatten()
+                })
+                .await;
+            let Some(entry) = entry else { return };
+            let _ = this.update(cx, |pal, cx| {
+                if pal.preview_generation != generation || !pal.preview_open || pal.mode != PaletteMode::Search {
+                    return;
+                }
+                if let Some(pv) = pal.preview.clone() {
+                    pv.update(cx, |pv, cx| {
+                        pv.set_occluded(false);
+                        pv.set_target(Some((stat_path, entry)), cx);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        if self.mode != PaletteMode::Search {
+            return;
+        }
+        if self.preview_open {
+            self.preview_open = false;
+            self.clear_preview_target(cx);
+        } else {
+            if self.selected_search_hit().is_none() {
+                return;
+            }
+            self.preview_open = true;
+            let _ = self.ensure_preview(cx);
+            self.refresh_preview(cx);
+        }
         cx.notify();
     }
 
@@ -523,7 +658,7 @@ impl CommandPalette {
         if blank {
             out = out
                 .child(div().child(crate::t!("Type a name to search indexed drives instantly.")))
-                .child(div().text_xs().child(crate::t!("Filters: type:image  ext:png,jpg  is:folder  folder: local")));
+                .child(div().text_xs().child(crate::t!("Filters: type:image  ext:png,jpg  is:folder  folder: local  .config/opencode")));
         } else if self.search.pending {
             out = out.child(div().child(crate::t!("Searching…")));
         } else if self.search.scope_not_indexed {
@@ -562,6 +697,8 @@ impl CommandPalette {
             text.push_str(" · ");
             text.push_str(crate::t!("Index is building for some drives"));
         }
+        text.push_str(" · ");
+        text.push_str(crate::t!("Ctrl+Space preview"));
         div().px_3().pb_1().text_xs().text_color(p.text_tertiary).child(text).into_any_element()
     }
 
@@ -681,6 +818,78 @@ impl Render for CommandPalette {
             list = list.child(self.row(ix, icon, label, keys, &p, cx));
             ix += 1;
         }
+        let preview_open = self.mode == PaletteMode::Search && self.preview_open && self.preview.is_some();
+        let viewport = window.viewport_size();
+        let max_card = (f32::from(viewport.width) - 32.).max(420.);
+        let card_w = if preview_open { 1000_f32.min(max_card) } else { 580_f32.min(max_card) };
+        let preview_w = (card_w * 0.4).clamp(240., 390.);
+        let preview_h = (f32::from(viewport.height) - 140.).clamp(240., 480.);
+        let left = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .child(
+                div()
+                    .h(px(38.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded(theme::RADIUS_SM)
+                    .bg(p.hover)
+                    .child(
+                        crate::text_menu::input(&self.input)
+                            .appearance(false)
+                            .prefix(
+                                Icon::new(match self.mode {
+                                    PaletteMode::Folders => L::Clock,
+                                    PaletteMode::Search => L::Search,
+                                    _ => L::Command,
+                                })
+                                    .size(px(14.))
+                                    .text_color(p.text_secondary),
+                            ),
+                    ),
+            )
+            .child(div().relative().child(list).when(scrolls, |d| {
+                d.child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll).id("palette-scrollbar").mode(gpui_kit::component::scroll::ScrollbarMode::Always))
+            }))
+            .when(self.mode == PaletteMode::Search && self.rows() > 0, |d| d.child(self.search_footer(&p)))
+            .when(self.rows() == 0, |d| {
+                if self.mode == PaletteMode::Search {
+                    return d.child(self.search_empty(&p));
+                }
+                let none = match self.mode {
+                    PaletteMode::Commands { .. } => crate::t!("Eşleşen komut yok"),
+                    PaletteMode::Folders if self.folders.is_empty() => crate::t!("Henüz gezilen klasör yok"),
+                    PaletteMode::Folders => crate::t!("Eşleşen klasör yok"),
+                    PaletteMode::Tabs => crate::t!("Eşleşen sekme yok"),
+                    PaletteMode::Search => unreachable!(),
+                };
+                d.child(div().p_3().text_sm().text_color(p.text_secondary).child(none))
+            });
+        let body: AnyElement = if preview_open {
+            let preview = self.preview.clone().expect("preview_open requires a preview entity");
+            h_flex()
+                .w_full()
+                .gap_3()
+                .items_start()
+                .child(left)
+                .child(
+                    div()
+                        .w(px(preview_w))
+                        .h(px(preview_h))
+                        .flex_shrink_0()
+                        .rounded(theme::RADIUS_SM)
+                        .border_1()
+                        .border_color(p.divider)
+                        .bg(p.content_bg)
+                        .overflow_hidden()
+                        .child(preview),
+                )
+                .into_any_element()
+        } else {
+            left.into_any_element()
+        };
         // scrim + card
         div()
             .id("palette-scrim")
@@ -698,8 +907,8 @@ impl Render for CommandPalette {
                     .absolute()
                     .top(px(72.))
                     .left(relative(0.5))
-                    .ml(px(-290.))
-                    .w(px(580.))
+                    .ml(px(-card_w / 2.))
+                    .w(px(card_w))
                     .p_2()
                     .gap_2()
                     .rounded(theme::RADIUS)
@@ -711,15 +920,23 @@ impl Render for CommandPalette {
                     .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                         let n = this.rows();
                         match ev.keystroke.key.as_str() {
+                            "space"
+                                if is_preview_shortcut(&ev.keystroke) && this.mode == PaletteMode::Search =>
+                            {
+                                cx.stop_propagation();
+                                this.toggle_preview(cx);
+                            }
                             "down" if n > 0 => {
                                 this.selected = (this.selected + 1) % n;
                                 this.scroll.scroll_to_item(this.selected);
+                                this.refresh_preview(cx);
                                 cx.stop_propagation();
                                 cx.notify();
                             }
                             "up" if n > 0 => {
                                 this.selected = (this.selected + n - 1) % n;
                                 this.scroll.scroll_to_item(this.selected);
+                                this.refresh_preview(cx);
                                 cx.stop_propagation();
                                 cx.notify();
                             }
@@ -730,45 +947,7 @@ impl Render for CommandPalette {
                             _ => {}
                         }
                     }))
-                    .child(
-                        div()
-                            .h(px(38.))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded(theme::RADIUS_SM)
-                            .bg(p.hover)
-                            .child(
-                                crate::text_menu::input(&self.input)
-                                    .appearance(false)
-                                    .prefix(
-                                        Icon::new(match self.mode {
-                                            PaletteMode::Folders => L::Clock,
-                                            PaletteMode::Search => L::Search,
-                                            _ => L::Command,
-                                        })
-                                            .size(px(14.))
-                                            .text_color(p.text_secondary),
-                                    ),
-                            ),
-                    )
-                    .child(div().relative().child(list).when(scrolls, |d| {
-                        d.child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll).id("palette-scrollbar").mode(gpui_kit::component::scroll::ScrollbarMode::Always))
-                    }))
-                    .when(self.mode == PaletteMode::Search && self.rows() > 0, |d| d.child(self.search_footer(&p)))
-                    .when(self.rows() == 0, |d| {
-                        if self.mode == PaletteMode::Search {
-                            return d.child(self.search_empty(&p));
-                        }
-                        let none = match self.mode {
-                            PaletteMode::Commands { .. } => crate::t!("Eşleşen komut yok"),
-                            PaletteMode::Folders if self.folders.is_empty() => crate::t!("Henüz gezilen klasör yok"),
-                            PaletteMode::Folders => crate::t!("Eşleşen klasör yok"),
-                            PaletteMode::Tabs => crate::t!("Eşleşen sekme yok"),
-                            PaletteMode::Search => unreachable!(),
-                        };
-                        d.child(div().p_3().text_sm().text_color(p.text_secondary).child(none))
-                    }),
+                    .child(body),
             )
     }
 }
@@ -790,12 +969,18 @@ mod tests {
 
     #[test]
     fn the_search_mode_strips_its_visible_prefix_and_the_f1_command_is_there() {
-        use super::search_query_text;
+        use super::{is_preview_shortcut, search_query_text};
+        use gpui_kit::{Keystroke, OperatingSystem};
         assert_eq!(search_query_text("search report"), "report");
         assert_eq!(search_query_text("SEARCH   folder: local  type:image"), "folder: local  type:image");
         assert_eq!(search_query_text("search"), "");
         assert_eq!(search_query_text("report"), "report");
         assert_eq!(search_query_text("ğğğğ"), "ğğğğ", "a non-ASCII query never slices inside a character");
+        let key = |s: &str| Keystroke::parse_with_os(s, OperatingSystem::Windows).unwrap();
+        assert!(is_preview_shortcut(&key("ctrl-space")));
+        assert!(!is_preview_shortcut(&key("space")));
+        assert!(!is_preview_shortcut(&key("ctrl-shift-space")));
+        assert!(!is_preview_shortcut(&key("ctrl-alt-space")));
         let list = commands();
         assert!(list.iter().any(|c| c.label == crate::i18n::t("Search files…") && c.keys == "Ctrl+Shift+E" && c.special == super::CmdSpecial::EnterSearch));
     }

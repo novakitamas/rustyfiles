@@ -199,7 +199,7 @@ pub fn search(request: &SearchRequest, cancel: &AtomicBool) -> SearchResponse {
         Some(score_name(name, &lower_terms))
     };
     let name_filter_needed = query.has_name_filter();
-    let rank_fn: Option<&(dyn Fn(&str) -> Option<i32> + Sync)> = name_filter_needed.then_some(&rank);
+    let rank_fn: Option<crate::nameindex::NameRank<'_>> = name_filter_needed.then_some(&rank);
 
     let max = request.max_results.max(1);
     let fetch = max.saturating_add(1);
@@ -225,6 +225,8 @@ pub fn search(request: &SearchRequest, cancel: &AtomicBool) -> SearchResponse {
             keep_all_names,
             fetch,
             rank_fn,
+            &query.path_terms,
+            &query.excluded_path_terms,
             cancel,
         ) {
             scanned_any = true;

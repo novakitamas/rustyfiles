@@ -130,6 +130,8 @@ pub enum QueryWarning {
     MissingValue(String),
     UnknownType(String),
     UnknownIs(String),
+    /// A negated known filter that is not supported (negative `ext:` works; others are ignored with this warning).
+    Unsupported(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -139,6 +141,10 @@ pub struct ParsedQuery {
     pub terms: Vec<String>,
     /// `-term` words: none may match the name.
     pub excluded_terms: Vec<String>,
+    /// Path-like terms (`.config/opencode`, `D:\Projects`): all must appear as component sequences in the entry path.
+    pub path_terms: Vec<String>,
+    /// `-path/term` words: none may appear as a component sequence in the entry path.
+    pub excluded_path_terms: Vec<String>,
     pub file_types: Vec<FileType>,
     /// Extension lists (lower case, no dot).
     pub extensions: Vec<String>,
@@ -191,6 +197,21 @@ fn known_key(key: &str) -> bool {
     matches!(key, "folder" | "type" | "kind" | "ext" | "is")
 }
 
+fn is_absolute_search_path(value: &str) -> bool {
+    let b = value.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+        || value.starts_with(r"\\")
+        || value.starts_with("//")
+}
+
+fn is_path_like(text: &str) -> bool {
+    text.contains(['/', '\\']) && text.chars().any(|c| c != '/' && c != '\\')
+}
+
+fn next_word_is_filter(w: &Word) -> bool {
+    !w.quoted && w.text.split_once(':').is_some_and(|(key, _)| known_key(&key.to_ascii_lowercase()))
+}
+
 fn add_extension_list(list: &mut Vec<String>, value: &str) -> bool {
     let mut any = false;
     for part in value.split([',', ';']) {
@@ -209,6 +230,10 @@ fn add_extension_list(list: &mut Vec<String>, value: &str) -> bool {
 
 /// Parses one search text (without the palette's leading `search ` prefix). Unknown `key:value` words stay ordinary
 /// name terms, so typing a colon does not break the query; known keys accept both `key:value` and `key: value`.
+/// Words with a path separator match entry paths as component sequences (so `.config/opencode` finds that subfolder and
+/// everything under it). `folder:` alone filters folders like `is:folder`; `folder: local|network|all` scopes roots,
+/// `folder: <absolute path>` scopes that subtree, a relative path scopes matching path components, and any other value
+/// filters folders by that name.
 pub fn parse(input: &str) -> ParsedQuery {
     let mut q = ParsedQuery { raw: input.to_string(), ..Default::default() };
     let ws = words(input);
@@ -226,33 +251,44 @@ pub fn parse(input: &str) -> ParsedQuery {
                 if known_key(&key_lower) {
                     let mut value = rest.trim_start_matches('=').trim().to_string();
                     if value.is_empty() {
-                        if i < ws.len() {
+                        if i < ws.len() && !next_word_is_filter(&ws[i]) {
                             value = ws[i].text.clone();
                             i += 1;
+                        } else if key_lower == "folder" {
+                            q.folders_only = true;
+                            continue;
                         } else {
                             q.warnings.push(QueryWarning::MissingValue(key_lower));
                             continue;
                         }
                     }
-                    if negative && key_lower == "ext" {
-                        if !add_extension_list(&mut q.excluded_extensions, &value) {
-                            q.warnings.push(QueryWarning::MissingValue(key_lower));
-                        }
-                        continue;
-                    }
                     if negative {
-                        q.terms.push(w.text.clone());
+                        if key_lower == "ext" {
+                            if !add_extension_list(&mut q.excluded_extensions, &value) {
+                                q.warnings.push(QueryWarning::MissingValue(key_lower));
+                            }
+                        } else {
+                            q.warnings.push(QueryWarning::Unsupported(key_lower));
+                        }
                         continue;
                     }
                     match key_lower.as_str() {
                         "folder" => {
                             let lower = value.to_ascii_lowercase();
-                            q.scope = match lower.as_str() {
-                                "local" => FolderScope::Local,
-                                "network" | "remote" => FolderScope::Network,
-                                "all" | "any" => FolderScope::All,
-                                _ => FolderScope::Path(PathBuf::from(value.clone())),
-                            };
+                            match lower.as_str() {
+                                "local" => q.scope = FolderScope::Local,
+                                "network" | "remote" => q.scope = FolderScope::Network,
+                                "all" | "any" => q.scope = FolderScope::All,
+                                _ if is_absolute_search_path(&value) => q.scope = FolderScope::Path(PathBuf::from(value)),
+                                _ if is_path_like(&value) => {
+                                    q.folders_only = true;
+                                    q.path_terms.push(value);
+                                }
+                                _ => {
+                                    q.folders_only = true;
+                                    q.terms.push(value);
+                                }
+                            }
                         }
                         "type" | "kind" => {
                             if let Some(t) = FileType::parse(&value) {
@@ -282,12 +318,25 @@ pub fn parse(input: &str) -> ParsedQuery {
                 && !term.is_empty()
                 && !term.starts_with('-')
             {
-                q.excluded_terms.push(term.to_string());
+                if is_path_like(term) {
+                    q.excluded_path_terms.push(term.to_string());
+                } else {
+                    q.excluded_terms.push(term.to_string());
+                }
                 continue;
             }
         }
         if !w.text.is_empty() {
-            q.terms.push(w.text.clone());
+            let colon = w.text.split_once(':');
+            let drive_path = colon.is_some_and(|(key, rest)| {
+                key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() && rest.starts_with(['\\', '/'])
+            });
+            let unknown_key_word = !w.quoted && colon.is_some() && !drive_path;
+            if !unknown_key_word && is_path_like(&w.text) {
+                q.path_terms.push(w.text.clone());
+            } else {
+                q.terms.push(w.text.clone());
+            }
         }
     }
     q
@@ -298,6 +347,8 @@ impl ParsedQuery {
     pub fn is_blank(&self) -> bool {
         self.terms.is_empty()
             && self.excluded_terms.is_empty()
+            && self.path_terms.is_empty()
+            && self.excluded_path_terms.is_empty()
             && self.file_types.is_empty()
             && self.extensions.is_empty()
             && self.excluded_extensions.is_empty()
@@ -352,14 +403,43 @@ mod tests {
         assert!(parse("kind:pdf").file_types == vec![FileType::Pdf]);
         assert!(parse("ext:.JPG;png").extensions == vec!["jpg", "png"]);
         assert!(parse("-ext:tmp").excluded_extensions == vec!["tmp"]);
-        let q = parse("type:unknown is:maybe folder:");
+        let q = parse("type:unknown is:maybe ext:");
         assert!(q.warnings.iter().any(|w| matches!(w, QueryWarning::UnknownType(_))));
         assert!(q.warnings.iter().any(|w| matches!(w, QueryWarning::UnknownIs(_))));
         assert!(q.warnings.iter().any(|w| matches!(w, QueryWarning::MissingValue(_))));
         assert_eq!(parse("note:video").terms, vec!["note:video"], "unknown key stays a name term");
+        let neg = parse("-type:image report");
+        assert!(neg.warnings.iter().any(|w| matches!(w, QueryWarning::Unsupported(_))));
+        assert_eq!(neg.terms, vec!["report"]);
         assert!(!parse("is:folder folder: local").has_name_filter());
         assert!(parse("ext:pdf").has_name_filter());
         assert!(parse("-draft").has_name_filter());
+    }
+
+    #[test]
+    fn paths_search_subfolders_and_folder_works_with_or_without_a_value() {
+        let q = parse(r#".config/opencode C:\Users\Tams -Users\Temp\skip"#);
+        assert!(q.terms.is_empty());
+        assert_eq!(q.path_terms, vec![".config/opencode", r"C:\Users\Tams"]);
+        assert_eq!(q.excluded_path_terms, vec![r"Users\Temp\skip"]);
+        assert!(!q.is_blank() && !q.has_name_filter());
+
+        let only = parse("folder:");
+        assert!(only.folders_only && only.warnings.is_empty() && !only.is_blank());
+
+        let named = parse("folder: opencode");
+        assert!(named.folders_only && named.scope == FolderScope::All);
+        assert_eq!(named.terms, vec!["opencode"]);
+
+        let relative = parse("folder: .config/opencode");
+        assert!(relative.folders_only);
+        assert_eq!(relative.path_terms, vec![".config/opencode"]);
+        assert_eq!(relative.scope, FolderScope::All);
+
+        let local = parse("folder: local");
+        assert_eq!(local.scope, FolderScope::Local);
+        assert!(!local.folders_only);
+        assert_eq!(parse(r#"folder: "D:\My Folder""#).scope, FolderScope::Path(PathBuf::from(r"D:\My Folder")));
     }
 
     #[test]

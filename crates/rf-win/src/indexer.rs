@@ -703,7 +703,9 @@ pub fn search_filtered_root(
     folders_excluded: bool,
     keep_all_names: bool,
     max: usize,
-    rank: Option<&(dyn Fn(&str) -> Option<i32> + Sync)>,
+    rank: Option<crate::nameindex::NameRank<'_>>,
+    required_paths: &[String],
+    excluded_paths: &[String],
     cancel: &AtomicBool,
 ) -> Option<Vec<(i32, PathBuf, bool)>> {
     let slot = {
@@ -715,7 +717,19 @@ pub fn search_filtered_root(
         return None;
     }
     let ix = slot.index.try_read_for(SEARCH_WAIT)?;
-    ix.as_ref()?.search_filtered(under, include_hidden, dirs_only, files_only, folders_excluded, keep_all_names, max, rank, cancel)
+    ix.as_ref()?.search_filtered(
+        under,
+        include_hidden,
+        dirs_only,
+        files_only,
+        folders_excluded,
+        keep_all_names,
+        max,
+        rank,
+        required_paths,
+        excluded_paths,
+        cancel,
+    )
 }
 
 /// (root, state, live entries, bytes in memory) per root.

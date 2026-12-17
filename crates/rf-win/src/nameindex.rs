@@ -614,6 +614,67 @@ fn pool(spinning: bool) -> rayon::ThreadPool {
 /// disk would make its head jump between them.
 static SPINNING_WALK: Mutex<()> = Mutex::new(());
 
+/// A name filter/scoring callback: `Some(score)` keeps the name, `None` drops it.
+pub type NameRank<'a> = &'a (dyn Fn(&str) -> Option<i32> + Sync);
+
+/// One path component of a path term, folded for matching; ASCII plain components skip folding every name.
+struct PathNeedle {
+    folded: Vec<char>,
+    ascii: Option<Vec<u8>>,
+    glob: bool,
+}
+
+impl PathNeedle {
+    fn new(part: &str) -> Option<Self> {
+        let folded = crate::search::fold(part);
+        if folded.is_empty() {
+            return None;
+        }
+        let glob = folded.iter().any(|&c| c == '*' || c == '?');
+        let ascii = (!glob && folded.iter().all(char::is_ascii)).then(|| folded.iter().map(|&c| c as u8).collect());
+        Some(Self { folded, ascii, glob })
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        if let Some(needle) = &self.ascii
+            && name.is_ascii()
+        {
+            return name.len() >= needle.len() && name.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+        }
+        let folded = crate::search::fold(name);
+        if self.glob {
+            crate::search::glob_match(&self.folded, &folded)
+        } else {
+            folded.len() >= self.folded.len() && folded.windows(self.folded.len()).any(|w| w == self.folded.as_slice())
+        }
+    }
+}
+
+/// Split a path term into folded component needles (bounded so the bit mask fits in a `u64`).
+fn path_needles(term: &str) -> Vec<PathNeedle> {
+    term.split(['/', '\\'])
+        .filter_map(|part| {
+            let part = part.trim();
+            (!part.is_empty() && part != "." && part != "..").then(|| PathNeedle::new(part)).flatten()
+        })
+        .take(60)
+        .collect()
+}
+
+/// One step of the path-component automaton: `parent` is the bit set of prefix lengths matched at the parent, bit
+/// `l` meaning the first `l` query components matched consecutively; bit `k` (all components) stays set for the whole
+/// subtree below a matching folder.
+fn advance_path_mask(parent: u64, name: &str, needles: &[PathNeedle]) -> u64 {
+    let k = needles.len();
+    let mut next = parent & (1u64 << k);
+    for (idx, needle) in needles.iter().enumerate() {
+        if (idx == 0 || parent & (1u64 << idx) != 0) && needle.matches(name) {
+            next |= 1u64 << (idx + 1);
+        }
+    }
+    next
+}
+
 impl Index {
     pub fn root(&self) -> &Path {
         &self.root
@@ -1060,10 +1121,39 @@ impl Index {
         Some(hits.into_iter().take(max).map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect())
     }
 
+    // -------------------------------------------------------------- filtered search
+
+    /// Whether `node`'s root-to-node path contains `needles` as consecutive component matches (with each component
+    /// matched case/Turkish-folded, by substring or glob). Once matched, every descendant inherits the match, so a path
+    /// term scopes to that folder and its whole subtree. Parents always come before their children in index order.
+    fn path_masks(&self, needles: &[PathNeedle]) -> Vec<u64> {
+        let n = self.parent.len();
+        let mut masks = vec![0u64; n];
+        let mut root_mask = 0u64;
+        for part in self.root.to_string_lossy().split(['/', '\\']) {
+            let part = part.trim();
+            if part.is_empty() || part == "." || part == "?" {
+                continue;
+            }
+            root_mask = advance_path_mask(root_mask, part, needles);
+        }
+        masks[0] = root_mask;
+        for i in 1..n {
+            if self.flags[i] & REMOVED != 0 {
+                continue;
+            }
+            let p = self.parent[i] as usize;
+            let parent_mask = if p < i { masks[p] } else { 0 };
+            masks[i] = advance_path_mask(parent_mask, self.name(i as u32), needles);
+        }
+        masks
+    }
+
     /// Search with an engine-provided name predicate and node filters (multiple terms, types/extensions, folder/file
-    /// restriction). `rank(name)` returns `Some(score)` for a name that passes the name-side filters or `None`; without
-    /// `rank` every name is kept (score 0). This scans each distinct name once and each node once, skipping folders when
-    /// `folders_excluded`, and stops early when `cancel` is set. Returns `None` when `under` is outside the index.
+    /// restriction, path component sequences). `rank(name)` returns `Some(score)` for a name that passes the name-side
+    /// filters or `None`; without `rank` every name is kept (score 0). This scans each distinct name once and each node
+    /// once, skipping folders when `folders_excluded`, path terms when present, and stops early when `cancel` is set.
+    /// Returns `None` when `under` is outside the index.
     #[allow(clippy::too_many_arguments)]
     pub fn search_filtered(
         &self,
@@ -1074,7 +1164,9 @@ impl Index {
         folders_excluded: bool,
         keep_all_names: bool,
         max: usize,
-        rank: Option<&(dyn Fn(&str) -> Option<i32> + Sync)>,
+        rank: Option<NameRank<'_>>,
+        required_paths: &[String],
+        excluded_paths: &[String],
         cancel: &AtomicBool,
     ) -> Option<Vec<(i32, PathBuf, bool)>> {
         if dirs_only && (files_only || folders_excluded) {
@@ -1092,6 +1184,26 @@ impl Index {
         if max == 0 || cancel.load(Ordering::Relaxed) {
             return Some(Vec::new());
         }
+        let required_path_masks: Vec<(Vec<u64>, u64)> = required_paths
+            .iter()
+            .filter_map(|term| {
+                let needles = path_needles(term);
+                (!needles.is_empty()).then(|| {
+                    let full = 1u64 << needles.len();
+                    (self.path_masks(&needles), full)
+                })
+            })
+            .collect();
+        let excluded_path_masks: Vec<(Vec<u64>, u64)> = excluded_paths
+            .iter()
+            .filter_map(|term| {
+                let needles = path_needles(term);
+                (!needles.is_empty()).then(|| {
+                    let full = 1u64 << needles.len();
+                    (self.path_masks(&needles), full)
+                })
+            })
+            .collect();
         let names = self.names.len();
         let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 16);
         let mut kept = vec![0u64; names.div_ceil(64)];
@@ -1135,7 +1247,7 @@ impl Index {
                 }
             } else {
                 const KEEP_NAMES: usize = 600;
-                scored.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                scored.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
                 scored.truncate(KEEP_NAMES);
                 let mut map: HashMap<u32, i32> = HashMap::with_capacity(scored.len());
                 for (sc, k) in &scored {
@@ -1156,7 +1268,8 @@ impl Index {
                 if lo >= hi {
                     break;
                 }
-                let (found, score_of, kept) = (&found, &score_of, &kept);
+                let (found, score_of, kept, required_path_masks, excluded_path_masks) =
+                    (&found, &score_of, &kept, &required_path_masks, &excluded_path_masks);
                 s.spawn(move || {
                     // Keep at most `max` best entries per worker (the union holds the overall best): a filter-only
                     // query such as `folder: local` must not collect millions of paths only to throw them away.
@@ -1185,6 +1298,11 @@ impl Index {
                             },
                             None => 0,
                         };
+                        if required_path_masks.iter().any(|(masks, full)| masks[i] & full == 0)
+                            || excluded_path_masks.iter().any(|(masks, full)| masks[i] & full != 0)
+                        {
+                            continue;
+                        }
                         if self.valid(i as u32, include_hidden, under) {
                             let key = (std::cmp::Reverse(sc), self.depth(i as u32), i as u32);
                             if best.len() < max {
@@ -2288,21 +2406,21 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let term = crate::search::Matcher::new("rapor");
         let rank_term = |name: &str| term.is_match(name).then_some(100);
-        let all = ix.search_filtered(None, false, false, false, false, false, 100, Some(&rank_term), &cancel).unwrap();
+        let all = ix.search_filtered(None, false, false, false, false, false, 100, Some(&rank_term), &[], &[], &cancel).unwrap();
         assert_eq!(names(&all.iter().map(|(_, p, _)| p.clone()).collect::<Vec<_>>()), ["RAPOR eski.docx", "Rapor.pdf"]);
         let pdf = rf_core::namefilter::parse("ext:pdf");
         let rank_pdf = |name: &str| pdf.ext_ok(name).then_some(10);
-        let only_pdf = ix.search_filtered(None, false, false, true, true, false, 100, Some(&rank_pdf), &cancel).unwrap();
+        let only_pdf = ix.search_filtered(None, false, false, true, true, false, 100, Some(&rank_pdf), &[], &[], &cancel).unwrap();
         assert_eq!(only_pdf.len(), 1);
         assert!(only_pdf[0].1.ends_with("Rapor.pdf") && !only_pdf[0].2, "extension filters skip folders and keep files");
         let any = |_: &str| Some(1);
-        let dirs = ix.search_filtered(None, false, true, false, false, true, 100, Some(&any), &cancel).unwrap();
+        let dirs = ix.search_filtered(None, false, true, false, false, true, 100, Some(&any), &[], &[], &cancel).unwrap();
         assert!(!dirs.is_empty() && dirs.iter().all(|(_, _, is_dir)| *is_dir));
         let under = root.join("Proje");
-        let narrowed = ix.search_filtered(Some(&under), false, false, false, false, true, 100, Some(&any), &cancel).unwrap();
+        let narrowed = ix.search_filtered(Some(&under), false, false, false, false, true, 100, Some(&any), &[], &[], &cancel).unwrap();
         assert!(narrowed.iter().all(|(_, p, _)| p.starts_with(&under)));
         let stopped = AtomicBool::new(true);
-        assert!(ix.search_filtered(None, false, false, false, false, true, 100, Some(&any), &stopped).unwrap().is_empty(), "a cancelled scan returns no hits");
+        assert!(ix.search_filtered(None, false, false, false, false, true, 100, Some(&any), &[], &[], &stopped).unwrap().is_empty(), "a cancelled scan returns no hits");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2311,13 +2429,42 @@ mod tests {
         let root = tree("filtered-cap");
         let ix = Index::build(&root, &AtomicBool::new(false));
         let cancel = AtomicBool::new(false);
-        let found = ix.search_filtered(None, false, false, false, false, true, 2, None, &cancel).unwrap();
+        let found = ix.search_filtered(None, false, false, false, false, true, 2, None, &[], &[], &cancel).unwrap();
         assert_eq!(found.len(), 2, "never more than `max`, even when every name is kept");
         assert!(found.iter().all(|(sc, _, _)| *sc == 0), "without a rank closure every hit has score 0");
-        let folders = ix.search_filtered(None, false, true, false, false, true, 50, None, &cancel).unwrap();
+        let folders = ix.search_filtered(None, false, true, false, false, true, 50, None, &[], &[], &cancel).unwrap();
         assert!(folders.len() >= 2 && folders.iter().all(|(_, _, is_dir)| *is_dir));
-        let files = ix.search_filtered(None, false, false, true, false, true, 50, None, &cancel).unwrap();
+        let files = ix.search_filtered(None, false, false, true, false, true, 50, None, &[], &[], &cancel).unwrap();
         assert!(files.iter().all(|(_, _, is_dir)| !*is_dir));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn path_terms_find_subfolders_and_their_children() {
+        let root = tree("path-filter");
+        let opencode = root.join("Users").join("me").join(".config").join("opencode");
+        std::fs::create_dir_all(opencode.join("nested")).unwrap();
+        std::fs::write(opencode.join("settings.json"), b"x").unwrap();
+        std::fs::write(opencode.join("nested").join("tool.js"), b"x").unwrap();
+        let other = root.join("Users").join("me").join(".config").join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("opencode.txt"), b"x").unwrap();
+        let ix = Index::build(&root, &AtomicBool::new(false));
+        let cancel = AtomicBool::new(false);
+        let term = vec![".config/opencode".to_string()];
+        let tests = ix.search_filtered(None, false, false, false, false, true, 100, None, &term, &[], &cancel).unwrap();
+        let found = names(&tests.iter().map(|(_, p, _)| p.clone()).collect::<Vec<_>>());
+        for expected in ["opencode", "nested", "settings.json", "tool.js"] {
+            assert!(found.contains(&expected.to_string()), "{expected} in {found:?}");
+        }
+        assert!(!found.contains(&"opencode.txt".to_string()), "another `.config` child stays out");
+        assert!(!found.iter().any(|n| n == "me" || n == ".config"), "ancestors are not part of the folder subtree");
+        let folder_term = vec![".config/opencode".to_string()];
+        let folders = ix.search_filtered(None, false, true, false, false, true, 100, None, &folder_term, &[], &cancel).unwrap();
+        assert!(folders.iter().all(|(_, _, is_dir)| *is_dir) && folders.iter().any(|(_, p, _)| p.ends_with("opencode")));
+        let excluded = vec![".config/opencode".to_string()];
+        let others = ix.search_filtered(None, false, false, false, false, true, 100, None, &[], &excluded, &cancel).unwrap();
+        assert!(!others.iter().any(|(_, p, _)| p.starts_with(&opencode)));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
