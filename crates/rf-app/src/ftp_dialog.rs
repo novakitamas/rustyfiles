@@ -24,6 +24,7 @@ type FormSlot = Rc<RefCell<Option<WeakEntity<Form>>>>;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Field {
+    Name,
     Host,
     Port,
     User,
@@ -47,6 +48,7 @@ enum Stop {
 
 /// What the dialog was given, for [`check`].
 struct Answers<'a> {
+    name: &'a str,
     host: &'a str,
     port: &'a str,
     user: &'a str,
@@ -98,7 +100,9 @@ fn check(a: &Answers) -> Result<Plan, (Field, &'static str)> {
         return Err((Field::Password, t!("The password is too long to remember")));
     }
     let remember = !a.anonymous && a.remember;
+    let name = a.name.trim();
     let site = FtpSite {
+        name: (!name.is_empty()).then(|| name.to_string()),
         host: host.to_string(),
         port,
         user: if a.anonymous { None } else { Some(user.to_string()) },
@@ -112,6 +116,7 @@ fn check(a: &Answers) -> Result<Plan, (Field, &'static str)> {
 }
 
 struct Form {
+    name: Entity<InputState>,
     host: Entity<InputState>,
     port: Entity<InputState>,
     user: Entity<InputState>,
@@ -143,9 +148,15 @@ impl Form {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let name_text = initial.as_ref().and_then(|s| s.name.clone()).unwrap_or_default();
         let host_text = initial.as_ref().map(|s| s.host.clone()).unwrap_or_default();
         let port_text = initial.as_ref().map(|s| s.port.to_string()).unwrap_or_else(|| "21".to_string());
         let user_text = initial.as_ref().and_then(|s| s.user.clone()).unwrap_or_default();
+        let name = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(t!("Display name"));
+            s.set_value(name_text, window, cx);
+            s
+        });
         let host = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("example.com");
             s.set_value(host_text, window, cx);
@@ -162,7 +173,7 @@ impl Form {
             s
         });
         let password = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Password")).masked(true));
-        let subs = [&host, &port, &user, &password]
+        let subs = [&name, &host, &port, &user, &password]
             .into_iter()
             .map(|i| {
                 cx.subscribe_in(i, window, |this: &mut Form, _, ev: &InputEvent, window, cx| match ev {
@@ -174,6 +185,7 @@ impl Form {
             .collect();
         let (anonymous, mode, tls) = initial.as_ref().map_or((false, FtpMode::Passive, false), |s| (s.anonymous, s.mode, s.tls));
         Self {
+            name,
             host,
             port,
             user,
@@ -196,11 +208,13 @@ impl Form {
     }
 
     fn plan(&mut self, cx: &mut Context<Self>) -> Option<Plan> {
+        let name = self.name.read(cx).value();
         let host = self.host.read(cx).value();
         let port = self.port.read(cx).value();
         let user = self.user.read(cx).value();
         let password = self.password.read(cx).value();
         let answers = Answers {
+            name: &name,
             host: &host,
             port: &port,
             user: &user,
@@ -232,6 +246,7 @@ impl Form {
 
     fn stops(&self) -> Vec<Stop> {
         let mut v = vec![
+            Stop::Text(self.name.clone()),
             Stop::Text(self.host.clone()),
             Stop::Text(self.port.clone()),
             Stop::Text(self.user.clone()),
@@ -273,7 +288,7 @@ impl Form {
     }
 
     fn has_keys(&self, window: &Window, cx: &App) -> bool {
-        [&self.host, &self.port, &self.user, &self.password].iter().any(|i| i.read(cx).focus_handle(cx).is_focused(window))
+        [&self.name, &self.host, &self.port, &self.user, &self.password].iter().any(|i| i.read(cx).focus_handle(cx).is_focused(window))
             || self.anonymous_key.is_focused(window)
             || self.remember_key.is_focused(window)
             || self.tls_key.is_focused(window)
@@ -371,6 +386,11 @@ impl Render for Form {
         let label = |text: &'static str| div().text_xs().text_color(p.text_secondary).child(text);
         let fault = |text: &'static str| div().text_xs().text_color(p.danger).child(text);
 
+        let name = v_flex()
+            .gap_1()
+            .child(label(t!("Display name")))
+            .child(text_box(&self.name, false, None, border(&self.name, Field::Name, cx), &p))
+            .child(div().text_xs().text_color(p.text_secondary).child(t!("Shown on Home and the sidebar; leave empty to use the address.")));
         let host = v_flex()
             .gap_1()
             .child(label(t!("Host")))
@@ -428,6 +448,7 @@ impl Render for Form {
             .gap_3()
             .on_action(cx.listener(|this, _: &crate::actions::DialogNext, window, cx| this.tab(1, window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::DialogPrev, window, cx| this.tab(-1, window, cx)))
+            .child(name)
             .child(host)
             .child(port)
             .child(user)
@@ -614,6 +635,7 @@ mod tests {
 
     fn answers() -> Answers<'static> {
         Answers {
+            name: "My FTP",
             host: "example.com",
             port: "21",
             user: "me",
@@ -670,8 +692,11 @@ mod tests {
         assert_eq!(p.password.as_deref(), Some("secret"));
         assert!(p.remember);
         assert_eq!(p.site.url(), "ftps://me@example.com:2121/");
+        assert_eq!(p.site.display_name(), "My FTP");
         assert_eq!(p.site.mode, FtpMode::Active);
         let no_remember = check(&Answers { remember: false, ..answers() }).unwrap();
         assert!(!no_remember.remember);
+        let unnamed = check(&Answers { name: "  ", ..answers() }).unwrap();
+        assert_eq!(unnamed.site.display_name(), "ftp://me@example.com");
     }
 }

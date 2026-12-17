@@ -87,6 +87,7 @@ pub mod shell;
 mod snip;
 mod sftp_ask;
 mod ftp_dialog;
+mod ftp_util;
 mod shell_view;
 mod select_box;
 mod seasonal;

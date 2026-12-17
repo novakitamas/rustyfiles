@@ -3,6 +3,7 @@
 
 use crate::t;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use futures::channel::oneshot;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -535,7 +536,12 @@ impl FolderView {
     /// Delete on an FTP server: for good (it has no recycle bin), after asking; the server deletes, then the list is read again.
     fn delete_on_ftp(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         // a link to a folder is deleted as a link (DELE), not by walking into its target
-        let items: Vec<(String, bool)> = self.ftp_items(&paths).into_iter().map(|(url, is_dir, link)| (url, is_dir && !link)).collect();
+        let jobs: Vec<(String, bool, PathBuf)> = self
+            .ftp_items(&paths)
+            .into_iter()
+            .zip(paths.iter().cloned())
+            .map(|((url, is_dir, link), path)| (url, is_dir && !link, path))
+            .collect();
         let what = if paths.len() == 1 { format!("\"{}\"", rf_core::history::display_name(&paths[0])) } else { crate::i18n::items(paths.len()) };
         let view = cx.entity().downgrade();
         crate::prompt::show(
@@ -544,20 +550,27 @@ impl FolderView {
             None,
             vec![
                 crate::prompt::Button::new(t!("Sil"), crate::prompt::Kind::Danger, move |_, _, cx| {
-                    let (items, view) = (items.clone(), view.clone());
-                    let title = format!("{} {}", t!("Kalıcı olarak siliniyor:"), crate::i18n::items(items.len()));
+                    let (jobs, view) = (jobs.clone(), view.clone());
+                    let deleted = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+                    let deleted_bg = deleted.clone();
+                    let title = format!("{} {}", t!("Kalıcı olarak siliniyor:"), crate::i18n::items(jobs.len()));
                     crate::status_center::start_with(
                         cx,
                         title,
                         move |t| {
-                            for (url, is_dir) in &items {
+                            for (url, is_dir, path) in &jobs {
                                 if !rf_win::ftp::delete_tracked(url, *is_dir, &t)? {
                                     return Ok(false);
                                 }
+                                deleted_bg.lock().unwrap().push(path.clone());
                             }
                             Ok(true)
                         },
                         Some(Box::new(move |_, cx| {
+                            let gone = deleted.lock().unwrap().clone();
+                            if !gone.is_empty() {
+                                crate::tags::update(cx, |t| t.forget(&gone));
+                            }
                             let _ = view.update(cx, |v, cx| v.refresh(cx));
                         })),
                     );
@@ -1255,6 +1268,15 @@ impl FolderView {
             if let Some(dir) = self.parent_of(ei).map(|d| d.to_path_buf()) {
                 let from = dir.join(&old);
                 let to = dir.join(&new_name);
+                let ftp = rf_win::ftp::is_ftp(&from);
+                if ftp && !old.eq_ignore_ascii_case(&new_name)
+                    && self.entries.iter().any(|e| e.name.as_ref().eq_ignore_ascii_case(&new_name) && e.name.as_ref() != old)
+                {
+                    let msg = format!("{}\n\n{}", new_name, crate::t!("Bu adda bir öğe zaten var. Başka bir ad deneyin."));
+                    crate::prompt::notice(crate::t!("Yeniden adlandır").to_string(), msg, window, cx);
+                    cx.notify();
+                    return false;
+                }
                 self.set_reselect_renamed(new_name.clone());
                 // (the row shows the new name at once, not the old one until the watcher has seen the rename)
                 self.show_renamed(&old, &new_name);
@@ -1262,7 +1284,7 @@ impl FolderView {
                 let ext = |n: &str| std::path::Path::new(n).extension().map(|e| e.to_string_lossy().to_lowercase());
                 let warn = cx.global::<crate::settings::Settings>().warn_extension_change;
                 // (a dialog of our own, in the window: it was a Windows message box, which opened behind the window, issue 30)
-                let asks = warn && !self.entry(ei).is_dir() && ext(&old).is_some() && ext(&old) != ext(&new_name);
+                let asks = !ftp && warn && !self.entry(ei).is_dir() && ext(&old).is_some() && ext(&old) != ext(&new_name);
                 quiet = !asks;
                 let confirm_rx = if asks {
                     let msg = crate::t!("Dosya adı uzantısını değiştirirseniz dosya kullanılamaz hale gelebilir. Değiştirmek istediğinizden emin misiniz?").to_string();
@@ -1280,14 +1302,18 @@ impl FolderView {
                         }
                     }
                     // Another item already has that name (a case-only change is fine): say so
-                    // plainly instead of the shell's "parameter is incorrect".
-                    let (src, dst) = (f2.clone(), f2.with_file_name(&n2));
-                    let clash = cx
-                        .background_spawn(async move {
+                    // plainly instead of the shell's "parameter is incorrect". FTP clashes were checked against the
+                    // loaded listing on the UI thread, never by looking at the local filesystem.
+                    let clash = if ftp {
+                        false
+                    } else {
+                        let (src, dst) = (f2.clone(), f2.with_file_name(&n2));
+                        cx.background_spawn(async move {
                             let case_only = src.to_string_lossy().to_lowercase() == dst.to_string_lossy().to_lowercase();
                             !case_only && std::fs::symlink_metadata(&dst).is_ok()
                         })
-                        .await;
+                        .await
+                    };
                     if clash {
                         let msg = format!("{}\n\n{}", n2, crate::t!("Bu adda bir öğe zaten var. Başka bir ad deneyin."));
                         let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::t!("Yeniden adlandır"), msg, window, cx));
@@ -1295,8 +1321,9 @@ impl FolderView {
                         return;
                     }
                     // a folder that is renamed: nothing of ours may hold one under it (issue 1236; see `workspace::release_paths`)
-                    let _ = cx.update(|cx| crate::workspace::release_paths(std::slice::from_ref(&f2), cx));
-                    let ftp = rf_win::ftp::is_ftp(&f2);
+                    if !ftp {
+                        let _ = cx.update(|cx| crate::workspace::release_paths(std::slice::from_ref(&f2), cx));
+                    }
                     let result = loop {
                         let (tx, rx) = oneshot::channel::<anyhow::Result<bool>>();
                         let (f3, n3) = (f2.clone(), n2.clone());
@@ -1317,20 +1344,31 @@ impl FolderView {
                     };
                     match result {
                         Ok(Ok(true)) if ftp => {
-                            // nothing watches a server: the list is read again
-                            let _ = this.update(cx, |v, cx| v.refresh(cx));
+                            let _ = cx.update(|cx| crate::tags::moved_tree(cx, &from, &to));
+                            let (from, to) = (from.clone(), to.clone());
+                            // nothing watches a server: the list is read again, and pins/groups/open tabs follow
+                            let _ = this.update(cx, |v, cx| {
+                                v.refresh(cx);
+                                cx.emit(crate::folder_view::FolderEvent::PlaceRenamed(from, to));
+                            });
                         }
                         Ok(Ok(true)) => {
                             crate::undo::push(crate::undo::UndoOp::Renamed { from: from.clone(), to: to.clone() });
                             let _ = cx.update(|cx| {
-                                crate::tags::update(cx, |t| t.moved(&from, &to));
+                                crate::tags::moved_tree(cx, &from, &to);
                                 // a pinned folder renamed in the list: its pin follows it
                                 crate::places::pins_follow(cx, &from, Some(&to));
                             });
                         }
                         other => {
+                            let mut shown = None;
                             if let Ok(Err(e)) = other {
                                 log::warn!("rename: {e:#}");
+                                shown = Some(format!("{e:#}"));
+                            }
+                            if ftp && let Some(msg) = shown {
+                                let msg = format!("{n2}\n\n{msg}");
+                                let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::t!("Yeniden adlandır"), msg, window, cx));
                             }
                             // nothing to wait for
                             let _ = this.update(cx, |v, cx| v.rename_failed(cx));

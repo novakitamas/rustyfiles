@@ -2539,6 +2539,7 @@ impl Workspace {
         let sub = cx.subscribe_in(&tab, window, |this, emitter, ev: &FolderEvent, window, cx| match ev {
             FolderEvent::Picked(paths) => crate::picker::picked(this, paths.clone(), window, cx),
             FolderEvent::SidebarMenu(path) => this.sidebar_menu(path.clone(), window, cx),
+            FolderEvent::PlaceRenamed(from, to) => this.place_renamed(from, to, cx),
             FolderEvent::ToOtherPane(kind, paths) => {
                 if let Some(other) = this.other_pane(emitter) {
                     let dest = match other.read(cx).location() {
@@ -5483,6 +5484,134 @@ impl Workspace {
 
     /// Right-click on a sidebar folder/drive: the Explorer menu (eject, properties, format…)
     /// plus open in new tab/window and pin/unpin.
+    fn refresh_ftp_places(&mut self, cx: &mut Context<Self>) {
+        self.places.update(cx, |p, cx| p.refresh(cx));
+    }
+
+    fn remove_ftp_site(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = crate::ftp_util::ftp_site_index(&path, &cx.global::<crate::settings::Settings>().ftp_sites) else { return };
+        let site = cx.global::<crate::settings::Settings>().ftp_sites[ix].clone();
+        let answer = crate::prompt::ask(
+            t!("Remove FTP server…"),
+            format!("{}\n\n{}", site.display_name(), t!("Remove this FTP server from the saved locations? Files on the server are not deleted.")),
+            window,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if !answer.await.unwrap_or(false) {
+                return;
+            }
+            let remove_path = path.clone();
+            let removed: Option<crate::settings::FtpSite> = cx.update(|cx| {
+                let sites = &cx.global::<crate::settings::Settings>().ftp_sites;
+                let ix = crate::ftp_util::ftp_site_index(&remove_path, sites)?;
+                let site = sites[ix].clone();
+                crate::settings::update(cx, |s| {
+                    if let Some(ix) = crate::ftp_util::ftp_site_index(&remove_path, &s.ftp_sites) {
+                        s.ftp_sites.remove(ix);
+                    }
+                });
+                Some(site)
+            });
+            if let Some(site) = removed {
+                if let Some(u) = rf_win::ftp::FtpUrl::parse(&site.url()) {
+                    let target = u.target();
+                    let name = site.display_name();
+                    rf_win::ftp::forget_session_password(&target);
+                    // (Credential Manager is a system service: never wait for it on the interface thread)
+                    let vault_target = target.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = rf_win::ftp::forget_saved_password(&vault_target) {
+                            log::warn!("ftp: forgetting the saved password of {name}: {e}");
+                        }
+                    });
+                }
+                let _ = this.update(cx, |ws, cx| ws.refresh_ftp_places(cx));
+            }
+        })
+        .detach();
+    }
+
+    fn rename_ftp_site(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(site) = cx.global::<crate::settings::Settings>().ftp_sites.get(ix).cloned() else { return };
+        let url = site.url();
+        let old = site.display_name();
+        let me = cx.entity().downgrade();
+        crate::prompt::show(
+            t!("Rename FTP server"),
+            None,
+            Some((old, String::new())),
+            vec![
+                crate::prompt::Button::new(t!("Yeniden adlandır"), crate::prompt::Kind::Primary, move |text, _, cx| {
+                    let name = text.unwrap_or_default().trim().to_string();
+                    if name.is_empty() {
+                        return Err(t!("The FTP server name cannot be empty").to_string());
+                    }
+                    crate::settings::update(cx, |s| {
+                        if let Some(site) = s.ftp_sites.iter_mut().find(|s| s.url() == url) {
+                            let label = site.url_label();
+                            site.name = if name == label { None } else { Some(name.clone()) };
+                        }
+                    });
+                    let _ = me.update(cx, |ws, cx| ws.refresh_ftp_places(cx));
+                    Ok(())
+                }),
+                crate::prompt::Button::cancel(),
+            ],
+            window,
+            cx,
+        );
+    }
+
+    fn rename_ftp_place(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        const INVALID: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+        let Some((parent, old)) = crate::ftp_util::ftp_parent_and_name(&path) else { return };
+        let me = cx.entity().downgrade();
+        let handle = window.window_handle();
+        crate::prompt::show(
+            t!("Yeniden adlandır"),
+            None,
+            Some((old.clone(), String::new())),
+            vec![
+                crate::prompt::Button::new(t!("Yeniden adlandır"), crate::prompt::Kind::Primary, move |text, _, cx| {
+                    let name = text.unwrap_or_default().trim().to_string();
+                    let name = if cx.global::<crate::settings::Settings>().fix_name_characters { rf_core::rename::tidy_name(&name) } else { name };
+                    if name.is_empty() || name.contains(INVALID) || name.ends_with('.') {
+                        return Err(t!("Dosya adı şu karakterleri içeremez: \\ / : * ? \" < > | ve nokta ile bitemez.").to_string());
+                    }
+                    if name == old {
+                        return Ok(());
+                    }
+                    let from = path.clone();
+                    let to = crate::ftp_util::ftp_child_path(&parent, &name);
+                    let me = me.clone();
+                    let handle = handle;
+                    cx.spawn(async move |cx| {
+                        let from_bg = from.clone();
+                        let name_bg = name.clone();
+                        let result = cx.background_spawn(async move { rf_win::ftp::rename(&from_bg.to_string_lossy(), &name_bg) }).await;
+                        match result {
+                            Ok(()) => {
+                                cx.update(|cx| crate::tags::moved_tree(cx, &from, &to));
+                                let _ = me.update(cx, |ws, cx| ws.place_renamed(&from, &to, cx));
+                            }
+                            Err(e) => {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    crate::prompt::notice(t!("Yeniden adlandır"), format!("{name}\n\n{e}"), window, cx);
+                                });
+                            }
+                        }
+                    })
+                    .detach();
+                    Ok(())
+                }),
+                crate::prompt::Button::cancel(),
+            ],
+            window,
+            cx,
+        );
+    }
+
     fn sidebar_menu(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(windows)]
         let shift = unsafe {
@@ -5496,7 +5625,8 @@ impl Workspace {
     /// The sidebar's folder menu at `at`; `classic`: Windows' own menu (extended verbs) instead of ours.
     fn sidebar_menu_at(&mut self, path: PathBuf, classic: bool, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon, Sub};
-        if classic {
+        let ftp_path = crate::ftp_util::is_ftp_path(&path);
+        if classic && !ftp_path {
             // the classic Explorer menu, extended verbs included, with our terminal rows as in the file list's Shift menu; none
             // where no terminal can start. (Made here, on the interface's thread, as `show_native_menu` makes its rows.)
             const TERMINAL: u32 = 1;
@@ -5556,41 +5686,24 @@ impl Workspace {
                 Item::action(t!("Kenar çubuğuna sabitle"), MenuIcon::Lucide(L::Pin), with(|ws, p, _, cx| ws.set_pinned(p, true, cx)))
             },
         ];
-        let path_url = path.to_string_lossy().replace('\\', "/");
-        if let Some(ix) = cx.global::<crate::settings::Settings>().ftp_sites.iter().position(|s| s.url() == path_url) {
+        let ftp_site_ix = crate::ftp_util::ftp_site_index(&path, &cx.global::<crate::settings::Settings>().ftp_sites);
+        if let Some(ix) = ftp_site_ix {
             let me_edit = me.clone();
             items.push(Item::action(t!("Edit FTP server…"), MenuIcon::Lucide(L::Pencil), move |window, cx| {
                 let Some(site) = cx.global::<crate::settings::Settings>().ftp_sites.get(ix).cloned() else { return };
                 let me = me_edit.clone();
                 crate::ftp_dialog::show_edit(ix, site, window, cx, move |url, window, cx| {
-                    let _ = me.update(cx, |ws, cx| ws.navigate(Location::Path(PathBuf::from(url)), window, cx));
+                    let _ = me.update(cx, |ws, cx| {
+                        ws.refresh_ftp_places(cx);
+                        ws.navigate(Location::Path(PathBuf::from(url)), window, cx);
+                    });
                 });
             }));
-            let remove_url = path_url.clone();
+            let remove_path = path.clone();
             let me_remove = me.clone();
-            items.push(Item::action(t!("Remove FTP server…"), MenuIcon::Lucide(L::Trash), move |_, cx| {
-                let removed = cx
-                    .global::<crate::settings::Settings>()
-                    .ftp_sites
-                    .iter()
-                    .find(|s| s.url() == remove_url)
-                    .cloned();
-                let Some(site) = removed else { return };
-                if let Some(u) = rf_win::ftp::FtpUrl::parse(&site.url()) {
-                    let target = u.target();
-                    let name = site.display_name();
-                    rf_win::ftp::forget_session_password(&target);
-                    // (Credential Manager is a system service: never wait for it on the interface thread)
-                    let vault_target = target.clone();
-                    std::thread::spawn(move || {
-                        if let Err(e) = rf_win::ftp::forget_saved_password(&vault_target) {
-                            log::warn!("ftp: forgetting the saved password of {name}: {e}");
-                        }
-                    });
-                }
-                let kept_url = site.url();
-                crate::settings::update(cx, move |s| s.ftp_sites.retain(|x| x.url() != kept_url));
-                let _ = me_remove.update(cx, |ws, cx| ws.places.update(cx, |p, cx| p.refresh(cx)));
+            items.push(Item::action(t!("Remove FTP server…"), MenuIcon::Lucide(L::Trash), move |window, cx| {
+                let remove_path = remove_path.clone();
+                let _ = me_remove.update(cx, |ws, cx| ws.remove_ftp_site(remove_path, window, cx));
             }));
         }
         if cx.global::<crate::settings::Settings>().sidebar_recent > 0 && crate::folder_history::is_listed(&path) {
@@ -5631,19 +5744,19 @@ impl Workspace {
             })),
         ]);
         // (a folder pinned from inside an archive, a pinned FTP folder: no terminal can start there)
-        if crate::ctx_menu::can_open_terminal(&path) {
+        if !ftp_path && crate::ctx_menu::can_open_terminal(&path) {
             items.extend([
                 Item::action(t!("Terminalde aç"), MenuIcon::Lucide(L::SquareTerminal), with(|_, p, _, _| crate::ctx_menu::open_terminal(p))),
                 Item::action(t!("Terminalde yönetici olarak aç"), MenuIcon::Lucide(L::ShieldCheck), with(|_, p, _, _| crate::ctx_menu::open_terminal_admin(p))),
             ]);
         }
         // a drive's disk usage, in a tab of its own (it was offered only on Home: a Discord report)
-        if path.parent().is_none() && !rf_win::localized::is_network(&path) {
+        if !ftp_path && path.parent().is_none() && !rf_win::localized::is_network(&path) {
             items.push(Item::action(t!("Disk kullanımını göster"), MenuIcon::Lucide(L::ChartPie), with(|ws, p, w, cx| ws.open_tab_beside(Location::DiskUsage(p), None, true, w, cx))));
         }
         // Windows' own Map / Disconnect network drive, on a drive's row (discussion 1063: they were in the command palette only, and
         // were looked for here, as in File Explorer's This PC)
-        if path.parent().is_none() {
+        if !ftp_path && path.parent().is_none() {
             items.push(Item::action(t!("Ağ sürücüsüne bağlan…"), MenuIcon::Lucide(L::Network), with(|_, _, w, _| {
                 let owner = Self::hwnd(w).unwrap_or(0);
                 std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
@@ -5656,7 +5769,7 @@ impl Workspace {
             }
         }
         // Flatten folder, as in the file list's menu (Discord: looked for in the folder tree too); not for a drive's root
-        if cx.global::<crate::settings::Settings>().show_flatten && path.parent().is_some() {
+        if !ftp_path && cx.global::<crate::settings::Settings>().show_flatten && path.parent().is_some() {
             items.push(Item::action(
                 t!("Klasörü düzleştir"),
                 MenuIcon::Lucide(L::FolderTree),
@@ -5672,15 +5785,18 @@ impl Workspace {
                 tree.update(cx, |t, cx| t.collapse_all(cx));
             }));
         }
-        items.extend([
-            // our Properties window (a drive gets its own page there)
+        items.push(
             Item::action(t!("Özellikler"), MenuIcon::Lucide(L::Wrench), with(|ws, p, _, cx| {
                 crate::properties_view::open(vec![p], ws.images.clone(), cx);
             }))
             .hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)),
-            Item::Separator,
-            Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: MenuIcon::Lucide(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None },
-        ]);
+        );
+        if !ftp_path {
+            items.extend([
+                Item::Separator,
+                Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: MenuIcon::Lucide(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None },
+            ]);
+        }
         // a cloud or WSL place can be taken off the sidebar on its own (it comes back from Settings > Files and folders)
         if self.places.read(cx).cloud.iter().any(|c| c.path == path) {
             let at = items.len() - 2;
@@ -5733,28 +5849,33 @@ impl Workspace {
                     });
                 }
             };
+            let trash = if ftp_site_ix.is_some() {
+                Quick::new(L::Trash, t!("Sil  (Del)"), true, with(|ws, p, w, cx| ws.remove_ftp_site(p, w, cx)))
+            } else {
+                Quick::new(L::Trash, t!("Sil  (Del)"), !root, with(|ws, p, w, cx| {
+                    ws.active_tab().clone().update(cx, |v, cx| v.delete_paths(vec![p], false, w, cx))
+                }))
+            };
             vec![
-                Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), !root, clip(rf_win::fileops::Transfer::Move)),
-                Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, clip(rf_win::fileops::Transfer::Copy)),
-                Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), rf_win::clipboard::can_paste(), with(|ws, p, w, cx| {
+                Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), !root && !ftp_path, clip(rf_win::fileops::Transfer::Move)),
+                Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), !ftp_path, clip(rf_win::fileops::Transfer::Copy)),
+                Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), !ftp_path && rf_win::clipboard::can_paste(), with(|ws, p, w, cx| {
                     ws.active_tab().clone().update(cx, |v, cx| v.paste_to(p, w, cx))
                 })),
                 Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), !root, with(|ws, p, w, cx| ws.rename_place(p, w, cx))),
                 Quick::new(
                     L::Share2,
                     t!("Paylaş"),
-                    true,
+                    !ftp_path,
                     with(|_, p, w, cx| {
                         crate::share::open(crate::look::window::hwnd_of(w), vec![p], cx);
                     }),
                 ),
-                Quick::new(L::Trash, t!("Sil  (Del)"), !root, with(|ws, p, w, cx| {
-                    ws.active_tab().clone().update(cx, |v, cx| v.delete_paths(vec![p], false, w, cx))
-                })),
+                trash,
                 Quick::new(
                     L::Wrench,
                     t!("Özellikler  (Alt+Enter)"),
-                    true,
+                    !ftp_path,
                     with(|ws, p, _, cx| {
                         crate::properties_view::open(vec![p], ws.images.clone(), cx)
                     }),
@@ -5768,8 +5889,10 @@ impl Workspace {
         } else {
             crate::fluent_menu::show(Menu { quick, items }, at, window, cx)
         };
-        let view = self.active_tab().downgrade();
-        crate::ctx_menu::load_shell_more(menu.downgrade(), rf_win::ctxmenu::ShellTarget::One(path), view, cx);
+        if !ftp_path {
+            let view = self.active_tab().downgrade();
+            crate::ctx_menu::load_shell_more(menu.downgrade(), rf_win::ctxmenu::ShellTarget::One(path), view, cx);
+        }
     }
 
     /// Renames a folder of the sidebar or the folder tree (its menu's Rename, issue 53): asks the new name, renames it off the
@@ -5779,6 +5902,14 @@ impl Workspace {
         // its own "a file with the same name" dialog, Discord 2026-12-13)
         if rf_win::sftp::is_sftp(&path) {
             crate::shell_view::sftp_read_only_notice(cx);
+            return;
+        }
+        if crate::ftp_util::is_ftp_path(&path) {
+            if let Some(ix) = crate::ftp_util::ftp_site_index(&path, &cx.global::<crate::settings::Settings>().ftp_sites) {
+                self.rename_ftp_site(ix, window, cx);
+            } else {
+                self.rename_ftp_place(path, window, cx);
+            }
             return;
         }
         let Some(old) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
@@ -5813,7 +5944,7 @@ impl Workspace {
                         Ok(true) => {
                             let _ = cx.update(|cx| {
                                 crate::undo::push(crate::undo::UndoOp::Renamed { from: from.clone(), to: to.clone() });
-                                crate::tags::update(cx, |t| t.moved(&from, &to));
+                                crate::tags::moved_tree(cx, &from, &to);
                                 let _ = me.update(cx, |ws, cx| ws.place_renamed(&from, &to, cx));
                             });
                         }
@@ -10799,7 +10930,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &AddFtpServer, window, cx| {
                 let me = cx.entity().downgrade();
                 crate::ftp_dialog::show_add(window, cx, move |url, window, cx| {
-                    let _ = me.update(cx, |ws, cx| ws.navigate(Location::Path(PathBuf::from(url)), window, cx));
+                    let _ = me.update(cx, |ws, cx| {
+                        ws.refresh_ftp_places(cx);
+                        ws.navigate(Location::Path(PathBuf::from(url)), window, cx);
+                    });
                 });
             }))
             .on_action(cx.listener(|this, _: &GoForward, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx))))

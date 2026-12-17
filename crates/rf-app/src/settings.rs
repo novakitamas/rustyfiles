@@ -975,6 +975,9 @@ pub enum DialogPlacement {
 /// A password is never stored here; Windows Credential Manager holds it when "Remember" is ticked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FtpSite {
+    /// Optional label shown on Home and the sidebar instead of the address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub host: String,
     #[serde(default = "default_ftp_port")]
     pub port: u16,
@@ -1009,8 +1012,8 @@ impl FtpSite {
         format!("{scheme}://{user}{host}{port}/")
     }
 
-    /// How the location is named in the sidebar and Home's network tiles: `ftp://[user@]host[:port]` (or `ftps://…`).
-    pub fn display_name(&self) -> String {
+    /// The address without the path, as the default label (`ftp://[user@]host[:port]` or `ftps://…`).
+    pub fn url_label(&self) -> String {
         let scheme = if self.tls { "ftps" } else { "ftp" };
         let host = if self.host.contains(':') && !self.host.starts_with('[') {
             format!("[{}]", self.host)
@@ -1024,6 +1027,16 @@ impl FtpSite {
             self.user.as_deref().filter(|u| !u.is_empty()).map(|u| format!("{u}@")).unwrap_or_default()
         };
         format!("{scheme}://{user}{host}")
+    }
+
+    /// How the location is named in the sidebar and Home's network tiles: the custom label when set, otherwise the address.
+    pub fn display_name(&self) -> String {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.url_label())
     }
 
     /// The options the FTP backend keeps for this location (mode, FTPS, anonymous).
@@ -3549,6 +3562,7 @@ mod tests {
         assert!(s.ftp_sites.is_empty());
         assert!(!toml::to_string_pretty(&s).unwrap().contains("ftp_sites"), "the default has no empty list");
         s.ftp_sites = vec![FtpSite {
+            name: Some("Work".into()),
             host: "example.com".into(),
             port: 2121,
             user: Some("me".into()),
@@ -3562,10 +3576,23 @@ mod tests {
         let back = super::Settings::parse_migrated(&text).unwrap();
         assert_eq!(back.ftp_sites, s.ftp_sites, "{text}");
         assert_eq!(back.ftp_sites[0].url(), "ftps://me@example.com:2121/");
-        assert_eq!(back.ftp_sites[0].display_name(), "ftps://me@example.com:2121");
-        let anon = FtpSite { host: "::1".into(), port: 21, user: Some("ignored".into()), anonymous: true, mode: rf_win::ftp::FtpMode::Passive, tls: false, remember: false };
-        assert_eq!(anon.url(), "ftp://[::1]/");
-        assert_eq!(anon.options().user, None);
+        assert_eq!(back.ftp_sites[0].display_name(), "Work");
+        assert_eq!(back.ftp_sites[0].url_label(), "ftps://me@example.com:2121");
+        let anonymous_site = FtpSite {
+            name: None,
+            host: "::1".into(),
+            port: 21,
+            user: Some("ignored".into()),
+            anonymous: true,
+            mode: rf_win::ftp::FtpMode::Passive,
+            tls: false,
+            remember: false,
+        };
+        assert_eq!(anonymous_site.url(), "ftp://[::1]/");
+        assert_eq!(anonymous_site.display_name(), "ftp://[::1]");
+        assert_eq!(anonymous_site.options().user, None);
+        let unnamed = FtpSite { name: Some("  ".into()), ..s.ftp_sites[0].clone() };
+        assert_eq!(unnamed.display_name(), "ftps://me@example.com:2121", "blank custom name falls back to address");
     }
 
     #[test]

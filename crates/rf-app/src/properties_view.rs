@@ -113,6 +113,12 @@ fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: Lock
         });
         return;
     }
+    if paths.iter().any(|p| rf_win::ftp::is_ftp(p)) {
+        crate::status_center::start(cx, t!("Özellikler").to_string(), |_| {
+            Err(anyhow::anyhow!(t!("Properties are not shown for items on an FTP server yet.")))
+        });
+        return;
+    }
     let key = same_items(&paths);
     if let Some(open) = open_window_for(&key, locked, cx) {
         if open.update(cx, |_, window, _| window.activate_window()).is_ok() {

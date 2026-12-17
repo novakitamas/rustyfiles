@@ -38,7 +38,13 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut TagStore)) {
 /// and the ones that are really gone leave the tags. Home counted them still, and the tag's list showed them (issue 1722).
 pub fn forget_deleted(cx: &mut App, paths: Vec<PathBuf>) {
     let store = &cx.global::<Tags>().0;
-    let tagged: Vec<PathBuf> = paths.into_iter().filter(|p| store.holds(p)).collect();
+    let (remote, local): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| rf_win::ftp::is_ftp(p));
+    let tagged_remote: Vec<PathBuf> = remote.into_iter().filter(|p| store.holds(p)).collect();
+    if !tagged_remote.is_empty() {
+        // (FTP paths have no local metadata to ask; our own delete already succeeded)
+        update(cx, |t| t.forget(&tagged_remote));
+    }
+    let tagged: Vec<PathBuf> = local.into_iter().filter(|p| cx.global::<Tags>().0.holds(p)).collect();
     if tagged.is_empty() {
         return;
     }
@@ -50,6 +56,40 @@ pub fn forget_deleted(cx: &mut App, paths: Vec<PathBuf>) {
         }
     })
     .detach();
+}
+
+/// The old/new path pairs for a renamed folder and everything tagged under it (case and slash style ignored).
+fn tree_move_pairs(paths: &[PathBuf], from: &std::path::Path, to: &std::path::Path) -> Vec<(PathBuf, PathBuf)> {
+    let from_key = rf_core::navtree::norm(from);
+    let prefix = format!("{from_key}\\");
+    let mut moves = Vec::new();
+    for p in paths {
+        let k = rf_core::navtree::norm(p);
+        if k == from_key {
+            moves.push((p.clone(), to.to_path_buf()));
+        } else if k.starts_with(&prefix) {
+            let new_path = if let Ok(rest) = p.strip_prefix(from) {
+                to.join(rest)
+            } else {
+                let suffix = k.strip_prefix(&prefix).unwrap_or("");
+                to.join(suffix.replace('\\', "/"))
+            };
+            moves.push((p.clone(), new_path));
+        }
+    }
+    moves
+}
+
+/// Keeps tags on a renamed FTP/local folder and on everything tagged under it.
+pub fn moved_tree(cx: &mut App, from: &std::path::Path, to: &std::path::Path) {
+    let moves = tree_move_pairs(&cx.global::<Tags>().0.all_paths(), from, to);
+    if !moves.is_empty() {
+        update(cx, |t| {
+            for (a, b) in moves {
+                t.moved(&a, &b);
+            }
+        });
+    }
 }
 
 /// Tagged items that are gone from the disk leave the tags, once, a while after the file manager starts, off the interface thread.
@@ -75,7 +115,7 @@ pub fn prune_gone(cx: &mut App) {
 /// Gone for good: not there, on a local drive whose root is there.
 fn is_gone(p: &std::path::Path) -> bool {
     let s = p.to_string_lossy();
-    if s.starts_with("\\\\") || s.starts_with("//") || rf_win::drives::is_network_path(p) {
+    if rf_win::ftp::is_ftp(p) || s.starts_with("\\\\") || s.starts_with("//") || rf_win::drives::is_network_path(p) {
         return false;
     }
     let root: PathBuf = p.components().take(2).collect();
@@ -198,6 +238,21 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn a_renamed_ftp_folder_moves_tags_on_itself_and_children() {
+        use super::tree_move_pairs;
+        let p = |s: &str| std::path::PathBuf::from(s);
+        let paths = vec![
+            p("ftp://me@host/dir"),
+            p(r"ftp://me@host/dir\child.txt"),
+            p("ftp://me@host/other.txt"),
+        ];
+        let moves = tree_move_pairs(&paths, &p("ftp://me@host/dir"), &p("ftp://me@host/renamed"));
+        assert_eq!(moves.len(), 2, "{moves:?}");
+        assert_eq!(moves[0].1, p("ftp://me@host/renamed"));
+        assert_eq!(moves[1].1, p("ftp://me@host/renamed/child.txt"));
+    }
+
+    #[test]
     fn tag_queries_with_and_or_not() {
         assert_eq!(parse_query("kırmızı"), vec![(Join::Or, "kırmızı".into())]);
         assert_eq!(parse_query("kırmızı and iş dosyası"), vec![(Join::Or, "kırmızı".into()), (Join::And, "iş dosyası".into())]);
@@ -243,6 +298,8 @@ mod prune_tests {
         std::fs::remove_file(&file).unwrap();
         assert!(is_gone(&file));
         assert!(!is_gone(std::path::Path::new(r"\\server\share\yok.txt")));
+        assert!(!is_gone(std::path::Path::new("ftp://me@example.com/klasor/dosya.txt")), "FTP tags are never pruned as local files");
+        assert!(!is_gone(std::path::Path::new("ftps://me@example.com:2121/klasor")));
         let absent = ('D'..='Z').map(|l| format!("{l}:\\")).find(|r| !std::path::Path::new(r).exists());
         if let Some(root) = absent {
             assert!(!is_gone(&std::path::Path::new(&root).join("yok.txt")), "an unplugged drive keeps its tags");

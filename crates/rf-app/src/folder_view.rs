@@ -811,6 +811,8 @@ pub enum FolderEvent {
     OpenInFrontTab(Location),
     /// Open the workspace's sidebar context menu for a Home drive card.
     SidebarMenu(PathBuf),
+    /// A folder was renamed inside the app on a remote (FTP) server: pins, groups and open tabs follow it.
+    PlaceRenamed(PathBuf, PathBuf),
     BulkRename(Vec<PathBuf>),
     AddToShelf(Vec<PathBuf>),
     /// Dual pane: copy/move the items into the other pane's folder.
@@ -3638,34 +3640,8 @@ impl FolderView {
             let generation = self.generation;
             let (tx, mut rx) = mpsc::unbounded::<Msg>();
             std::thread::spawn(move || {
-                #[cfg(windows)]
-                use std::os::windows::fs::MetadataExt;
-                let mut es = Vec::new();
-                let mut ps: Vec<Arc<std::path::Path>> = Vec::new();
-                for p in paths {
-                    let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
-                    let kind = if m.is_dir() { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File };
-                    #[cfg(windows)]
-                    let (size, mod_ms, cre_ms, attrs) = (
-                        m.file_size(),
-                        format::filetime_to_unix_ms(m.last_write_time()),
-                        format::filetime_to_unix_ms(m.creation_time()),
-                        m.file_attributes(),
-                    );
-                    #[cfg(not(windows))]
-                    let (size, mod_ms, cre_ms, attrs) = {
-                        let ms = |t: std::io::Result<std::time::SystemTime>| {
-                            t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
-                        };
-                        (if m.is_dir() { 0 } else { m.len() }, ms(m.modified()), ms(m.created()), 0u32)
-                    };
-                    let (entry, parent) = tagged_hit(&p, kind, size, mod_ms, cre_ms, attrs);
-                    es.push(entry);
-                    ps.push(parent);
-                }
-                let n = es.len();
-                let _ = tx.unbounded_send(Msg::Hits(es, ps));
-                let _ = tx.unbounded_send(Msg::Done(Ok(n)));
+                let result = send_tagged_hits(paths, &tx);
+                let _ = tx.unbounded_send(Msg::Done(result.map_err(|e| e)));
             });
             self._load_task = Some(cx.spawn(async move |this, cx| {
                 let mut msgs = Vec::new();
@@ -3767,27 +3743,8 @@ impl FolderView {
                 .name("rf-search".into())
                 .spawn(move || {
                     if let Some(paths) = tag_paths {
-                        let mut es = Vec::new();
-                        let mut ps: Vec<Arc<std::path::Path>> = Vec::new();
-                        for p in paths {
-                            #[cfg(windows)]
-                            use std::os::windows::fs::MetadataExt;
-                            let Ok(m) = std::fs::metadata(&p) else { continue };
-                            let ms = |t: std::io::Result<std::time::SystemTime>| {
-                                t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
-                            };
-                            let kind = if m.is_dir() { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File };
-                            #[cfg(windows)]
-                            let attrs = m.file_attributes();
-                            #[cfg(not(windows))]
-                            let attrs = 0u32;
-                            let (entry, parent) = tagged_hit(&p, kind, if m.is_dir() { 0 } else { m.len() }, ms(m.modified()), ms(m.created()), attrs);
-                            es.push(entry);
-                            ps.push(parent);
-                        }
-                        let n = es.len();
-                        let _ = tx.unbounded_send(Msg::Hits(es, ps));
-                        let _ = tx.unbounded_send(Msg::Done(Ok(n)));
+                        let result = send_tagged_hits(paths, &tx);
+                        let _ = tx.unbounded_send(Msg::Done(result));
                         return;
                     }
                     // 1. our name index (milliseconds) when it covers this folder
@@ -10786,6 +10743,7 @@ impl FolderView {
         }
         for (i, (name, target)) in network.into_iter().enumerate() {
             let shown_target = target.to_string_lossy().into_owned();
+            let menu_target = target.clone();
             network_grid = network_grid.child(
                 card(("home-net", i).into())
                     .child(
@@ -10802,7 +10760,14 @@ impl FolderView {
                             ),
                     )
                     .when(picked(&target), |d| d.bg(p.selection).border_color(p.accent))
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(target.clone(), ev, cx))),
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(target.clone(), ev, cx)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(FolderEvent::SidebarMenu(menu_target.clone()));
+                        }),
+                    ),
             );
         }
 
@@ -13240,6 +13205,105 @@ mod known_kind_tests {
     }
 }
 
+/// Builds tag-view rows for local paths (from filesystem metadata) and FTP paths (from one directory listing per
+/// parent folder, off the interface thread). Returns the rows count, or the FTP password/answer question carried in
+/// an error for the folder view to ask.
+fn send_tagged_hits(paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<Msg>) -> Result<usize, String> {
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
+    let mut results: Vec<Option<(Entry, Arc<Path>)>> = (0..paths.len()).map(|_| None).collect();
+    let mut ftp_groups: std::collections::HashMap<PathBuf, Vec<usize>> = std::collections::HashMap::new();
+    for (i, p) in paths.iter().enumerate() {
+        if crate::ftp_util::is_ftp_path(p) {
+            if let Some((parent, _)) = crate::ftp_util::ftp_parent_and_name(p) {
+                ftp_groups.entry(parent).or_default().push(i);
+            } else if let Some(root_hit) = ftp_root_hit(p) {
+                results[i] = Some(root_hit);
+            }
+            continue;
+        }
+        let Ok(m) = std::fs::symlink_metadata(p) else { continue };
+        let kind = if m.is_dir() { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File };
+        #[cfg(windows)]
+        let (size, mod_ms, cre_ms, attrs) = (
+            m.file_size(),
+            format::filetime_to_unix_ms(m.last_write_time()),
+            format::filetime_to_unix_ms(m.creation_time()),
+            m.file_attributes(),
+        );
+        #[cfg(not(windows))]
+        let (size, mod_ms, cre_ms, attrs) = {
+            let ms = |t: std::io::Result<std::time::SystemTime>| {
+                t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
+            };
+            (if m.is_dir() { 0 } else { m.len() }, ms(m.modified()), ms(m.created()), 0u32)
+        };
+        let (entry, parent) = tagged_hit(p, kind, size, mod_ms, cre_ms, attrs);
+        results[i] = Some((entry, parent));
+    }
+    let mut question = None;
+    for (parent, indices) in ftp_groups {
+        let url = parent.to_string_lossy().into_owned();
+        match rf_win::ftp::list(&url) {
+            Ok(entries) => {
+                for i in indices {
+                    let Some((_, name)) = crate::ftp_util::ftp_parent_and_name(&paths[i]) else { continue };
+                    let Some(entry) = entries
+                        .iter()
+                        .find(|e| e.name.as_ref() == name)
+                        .or_else(|| entries.iter().find(|e| e.name.as_ref().eq_ignore_ascii_case(&name)))
+                    else {
+                        continue;
+                    };
+                    results[i] = Some((entry.clone(), Arc::from(parent.clone())));
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if rf_win::ftp::Question::decode(&msg).is_some() {
+                    if question.is_none() {
+                        question = Some(msg);
+                    }
+                } else {
+                    log::warn!("tags: listing FTP folder {url}: {e}");
+                }
+            }
+        }
+    }
+    let mut es = Vec::new();
+    let mut ps: Vec<Arc<Path>> = Vec::new();
+    for (entry, parent) in results.into_iter().flatten() {
+        es.push(entry);
+        ps.push(parent);
+    }
+    let n = es.len();
+    if !es.is_empty() {
+        let _ = tx.unbounded_send(Msg::Hits(es, ps));
+    }
+    match question {
+        Some(e) => Err(e),
+        None => Ok(n),
+    }
+}
+
+/// A tagged saved FTP server root: shown as a directory tile named by its user/host; opening it goes to the root URL.
+fn ftp_root_hit(path: &Path) -> Option<(Entry, Arc<Path>)> {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let u = rf_win::ftp::FtpUrl::parse(&raw)?;
+    if u.path != "/" {
+        return None;
+    }
+    let root = PathBuf::from(format!("{}/", raw.trim_end_matches('/')));
+    let host = if u.port == 21 { u.host.clone() } else { format!("{}:{}", u.host, u.port) };
+    let label = match u.user.as_deref() {
+        Some(user) if !user.is_empty() && !user.eq_ignore_ascii_case("anonymous") => format!("{user}@{host}"),
+        _ => host,
+    };
+    let mut entry = Entry::new("", rf_core::EntryKind::Dir, 0, 0, 0, 0x10);
+    entry.label = Some(Arc::from(label));
+    Some((entry, Arc::from(root)))
+}
+
 fn tagged_hit(
     path: &Path,
     kind: rf_core::EntryKind,
@@ -13268,8 +13332,21 @@ fn tagged_hit(
 
 #[cfg(test)]
 mod tagged_hit_tests {
-    use super::{Path, tagged_hit};
+    use super::{Path, ftp_root_hit, tagged_hit};
     use rf_core::EntryKind;
+
+    #[test]
+    fn a_tagged_ftp_root_is_shown_as_a_named_directory() {
+        let (entry, parent) = ftp_root_hit(Path::new("ftp://me@host:2121/")).expect("root hit");
+        assert!(entry.is_dir());
+        assert_eq!(entry.shown(), "me@host:2121");
+        assert_eq!(parent.to_string_lossy().replace('\\', "/"), "ftp://me@host:2121/");
+        assert!(ftp_root_hit(Path::new("ftp://me@host:2121/dir")).is_none());
+        let (anon, _) = ftp_root_hit(Path::new("ftp://anonymous@host:2121/")).expect("anonymous root");
+        assert_eq!(anon.shown(), "host:2121");
+        let (plain, _) = ftp_root_hit(Path::new("ftp://host/")).expect("plain root");
+        assert_eq!(plain.shown(), "host");
+    }
 
     #[test]
     fn unc_share_roots_show_the_share_without_adding_a_path_component() {

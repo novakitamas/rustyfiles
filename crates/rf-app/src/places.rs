@@ -913,9 +913,7 @@ impl Places {
             // (less the drives the user hides and the ones Explorer hides)
             let drives = rf_win::drives::visible_drives();
             let libraries = if want_libraries { rf_win::libraries::list() } else { Vec::new() };
-            let mut network = rf_win::network::network_shortcuts();
-            network.extend(ftp_sites.iter().map(|s| (s.display_name(), PathBuf::from(s.url()))));
-            network.sort_by(|a, b| rf_core::sort::natural_cmp(&a.0, &b.0));
+            let network = crate::ftp_util::merge_network_locations(rf_win::network::network_shortcuts(), &ftp_sites);
             log::debug!("places: pins, drives, libraries and network read in {} ms", t.elapsed().as_millis());
             (pinned, user_folders, drives, libraries, network)
         });
