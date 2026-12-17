@@ -390,6 +390,25 @@ pub fn search(pattern: &str, dirs_only: bool, max: usize) -> Vec<(PathBuf, bool)
     out
 }
 
+/// Searches Everything with an expression already written in Everything's own syntax (for example
+/// `path:"kepek\2024" "2024"` or `wfn:"2024"`). Used by the search engine to supplement the built-in name index with
+/// drives and folders the index leaves out. Blocking: call off the UI thread.
+pub fn search_expression(expression: &str, dirs_only: bool, max: usize) -> Vec<(PathBuf, bool)> {
+    let expression = expression.trim();
+    if expression.is_empty() || max == 0 || !available() {
+        return Vec::new();
+    }
+    let expr = if dirs_only { format!("folder: {expression}") } else { expression.to_string() };
+    let cap = max.min(1000) as u32;
+    match query_with(&expr, REQUEST_FULL_PATH_AND_NAME, MATCHDIACRITICS, cap, SORT_PATH_ASCENDING) {
+        Ok(found) => found.into_iter().filter(|f| !f.name.is_empty()).map(|f| (PathBuf::from(f.name), f.dir)).collect(),
+        Err(e) => {
+            log::debug!("Everything expression search: {e:#}");
+            Vec::new()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -675,6 +675,44 @@ fn advance_path_mask(parent: u64, name: &str, needles: &[PathNeedle]) -> u64 {
     next
 }
 
+/// Whether a concrete `path` already found (by the name index or an auxiliary source such as Everything) satisfies the
+/// query's required/excluded path component terms, using the same matching rules as the indexed scan.
+pub(crate) fn path_matches(path: &Path, required_paths: &[String], excluded_paths: &[String]) -> bool {
+    let full = path.to_string_lossy();
+    let components: Vec<&str> = full
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+        .collect();
+    let matches_sequence = |needles: &[PathNeedle]| -> bool {
+        if needles.is_empty() {
+            return false;
+        }
+        let full_bit = 1u64 << needles.len();
+        let mut mask = 0u64;
+        for component in &components {
+            mask = advance_path_mask(mask, component, needles);
+            if mask & full_bit != 0 {
+                return true;
+            }
+        }
+        false
+    };
+    for term in required_paths {
+        let needles = path_needles(term);
+        if !needles.is_empty() && !matches_sequence(&needles) {
+            return false;
+        }
+    }
+    for term in excluded_paths {
+        let needles = path_needles(term);
+        if !needles.is_empty() && matches_sequence(&needles) {
+            return false;
+        }
+    }
+    true
+}
+
 impl Index {
     pub fn root(&self) -> &Path {
         &self.root
