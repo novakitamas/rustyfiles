@@ -3476,6 +3476,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Index is building for some drives", "Index is building for some drives"),
     ("More results are not shown", "More results are not shown"),
     ("Ctrl+Space preview", "Ctrl+Space preview"),
+    ("Folder contents", "Folder contents"),
     ("Host", "Host"),
     ("Port", "Port"),
     ("Username", "Username"),

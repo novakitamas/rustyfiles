@@ -1,8 +1,9 @@
 //! Command palette (Ctrl+Shift+P / F1): fuzzy-filter every command and the folders visited before (`folder_history`, unless
 //! `palette_folder_history` is off), or type a path to jump. Opened by Ctrl+P (`SearchFolderHistory`) it lists past folders only;
 //! opened by Ctrl+Shift+A (`SearchTabs`) the window's open tabs and the ones closed recently (issue 79, as FilePilot's tab search);
-//! its Search command (or Ctrl+Shift+E, `SearchFiles`) switches in place to the live whole-disk file search, with the visible
-//! `search ` prefix typed into the same field and filters such as `type:`, `ext:`, `is:` and `folder:`.
+//! its Search command switches in place to the live whole-disk file search, with the visible `search ` prefix typed into
+//! the same field and filters such as `type:`, `ext:`, `is:` and `folder:`; Ctrl+Shift+E (`SearchFiles`) opens the same
+//! search empty so its placeholder shows.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -201,7 +202,8 @@ pub enum PaletteMode {
     Folders,
     /// The window's tabs, open and recently closed (Ctrl+Shift+A).
     Tabs,
-    /// Instant whole-disk file search (`search ...`), entered from F1's Search command or Ctrl+Shift+E.
+    /// Instant whole-disk file search. Ctrl+Shift+E opens it empty with the placeholder; F1's Search command switches
+    /// in place and fills the visible `search ` prefix.
     Search,
 }
 
@@ -234,6 +236,15 @@ struct SearchState {
     warnings: Vec<rf_core::search_query::QueryWarning>,
 }
 
+#[derive(Default)]
+struct FolderPreviewState {
+    path: Option<PathBuf>,
+    entries: Vec<rf_core::Entry>,
+    loading: bool,
+    truncated: bool,
+    failed: bool,
+}
+
 /// How many rows are listed under the typed path's row. The tab search and file search list every tab or hit and show this many at a
 /// time, the rest by scrolling (issue 79: "it can only display a maximum of 12 tabs ... add a scrollbar").
 const VISIBLE: usize = 12;
@@ -262,12 +273,18 @@ pub struct CommandPalette {
     preview_open: bool,
     /// Discards a background stat for a preview target the selection has already left.
     preview_generation: u64,
+    /// What is inside the selected folder while the preview pane is open on a folder.
+    folder_preview: FolderPreviewState,
+    folder_cancel: Option<Arc<AtomicBool>>,
     _sub: Subscription,
 }
 
 impl Drop for CommandPalette {
     fn drop(&mut self) {
         if let Some(cancel) = self.search.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(cancel) = self.folder_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -299,6 +316,15 @@ fn is_preview_shortcut(keystroke: &Keystroke) -> bool {
         && keystroke.modifiers.control
         && !keystroke.modifiers.alt
         && !keystroke.modifiers.shift
+}
+
+/// Folder preview order: folders first, then names case-insensitively.
+fn sort_folder_entries(entries: &mut [rf_core::Entry]) {
+    entries.sort_by(|a, b| {
+        b.is_dir()
+            .cmp(&a.is_dir())
+            .then_with(|| a.shown().to_lowercase().cmp(&b.shown().to_lowercase()))
+    });
 }
 
 /// How well `label` matches the lowercase query `q`: a substring (earlier is better), else its letters in order (fewer gaps is
@@ -412,25 +438,13 @@ impl CommandPalette {
             PaletteMode::Tabs => crate::t!("Sekmelerde ara…"),
             PaletteMode::Search => crate::t!("Search files and folders…"),
         };
-        let initial = (mode == PaletteMode::Search).then_some("search ");
-        let input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder(hint);
-            if let Some(text) = initial {
-                s.set_value(text, window, cx);
-            }
-            s
-        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => this.refilter(cx),
             InputEvent::PressEnter { .. } => this.run_selected(window, cx),
             _ => {}
         });
-        input.update(cx, |s, cx| {
-            if mode == PaletteMode::Search {
-                s.set_selected_range(7..7, cx);
-            }
-            s.focus(window, cx);
-        });
+        input.update(cx, |s, cx| s.focus(window, cx));
         let cmds = if matches!(mode, PaletteMode::Folders | PaletteMode::Tabs | PaletteMode::Search) { Vec::new() } else { offered(commands(), terminal) };
         let mut this = Self {
             input,
@@ -447,6 +461,8 @@ impl CommandPalette {
             preview: None,
             preview_open: false,
             preview_generation: 0,
+            folder_preview: FolderPreviewState::default(),
+            folder_cancel: None,
             _sub: sub,
         };
         this.refilter(cx);
@@ -572,8 +588,16 @@ impl CommandPalette {
         self.preview.clone().expect("preview was just created")
     }
 
+    fn cancel_folder_listing(&mut self) {
+        if let Some(cancel) = self.folder_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.folder_preview = FolderPreviewState::default();
+    }
+
     fn clear_preview_target(&mut self, cx: &mut Context<Self>) {
         self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.cancel_folder_listing();
         let occluded = !self.preview_open;
         if let Some(pv) = self.preview.clone() {
             pv.update(cx, |pv, cx| {
@@ -583,8 +607,64 @@ impl CommandPalette {
         }
     }
 
-    /// Shows the selected search hit in the preview pane: its Entry is read off the UI thread; until that arrives a
-    /// minimal Entry (name/kind) lets the pane draw the icon and name at once.
+    /// Reads the selected folder's top-level entries off the UI thread for the preview pane.
+    fn start_folder_listing(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.folder_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let generation = self.preview_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.folder_cancel = Some(cancel.clone());
+        self.folder_preview = FolderPreviewState { path: Some(path.clone()), loading: true, ..Default::default() };
+        let work_path = path.clone();
+        let work = cx.background_spawn(async move {
+            const MAX_ENTRIES: usize = 400;
+            let reached = AtomicBool::new(false);
+            let mut entries: Vec<rf_core::Entry> = Vec::new();
+            let result = rf_win::list_dir(
+                &work_path,
+                512,
+                &|| cancel.load(Ordering::Relaxed) || reached.load(Ordering::Relaxed),
+                &mut |batch| {
+                    if entries.len() >= MAX_ENTRIES {
+                        reached.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    let room = MAX_ENTRIES - entries.len();
+                    if batch.len() > room {
+                        reached.store(true, Ordering::Relaxed);
+                    }
+                    entries.extend(batch.into_iter().take(room));
+                },
+            );
+            let truncated = reached.load(Ordering::Relaxed);
+            let failed = result.is_err() && !truncated && !cancel.load(Ordering::Relaxed);
+            sort_folder_entries(&mut entries);
+            (entries, truncated, failed)
+        });
+        cx.spawn(async move |this, cx| {
+            let (entries, truncated, failed) = work.await;
+            let _ = this.update(cx, |pal, cx| {
+                if pal.preview_generation != generation
+                    || !pal.preview_open
+                    || pal.mode != PaletteMode::Search
+                    || pal.folder_preview.path.as_ref() != Some(&path)
+                {
+                    return;
+                }
+                pal.folder_preview.entries = entries;
+                pal.folder_preview.loading = false;
+                pal.folder_preview.truncated = truncated;
+                pal.folder_preview.failed = failed;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Shows the selected search hit in the preview pane: folders list their contents; files read their Entry off
+    /// the UI thread; until that arrives a minimal Entry (name/kind) lets the pane draw the icon and name at once.
     fn refresh_preview(&mut self, cx: &mut Context<Self>) {
         if !self.preview_open || self.mode != PaletteMode::Search {
             return;
@@ -593,6 +673,16 @@ impl CommandPalette {
             self.clear_preview_target(cx);
             return;
         };
+        if is_dir {
+            let pv = self.ensure_preview(cx);
+            pv.update(cx, |pv, cx| {
+                pv.set_target(None, cx);
+                pv.set_occluded(false);
+            });
+            self.start_folder_listing(path, cx);
+            return;
+        }
+        self.cancel_folder_listing();
         self.preview_generation = self.preview_generation.wrapping_add(1);
         let generation = self.preview_generation;
         let pv = self.ensure_preview(cx);
@@ -700,6 +790,79 @@ impl CommandPalette {
         text.push_str(" · ");
         text.push_str(crate::t!("Ctrl+Space preview"));
         div().px_3().pb_1().text_xs().text_color(p.text_tertiary).child(text).into_any_element()
+    }
+
+    fn render_folder_preview(&self, p: &Palette) -> AnyElement {
+        let name = self
+            .folder_preview
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut col = v_flex()
+            .id("folder-preview")
+            .size_full()
+            .p_3()
+            .gap_2()
+            .overflow_y_scroll();
+        col = col.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(Icon::new(L::Folder).size(px(18.)).text_color(p.text_secondary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(crate::rtl::display_text(&name)),
+                ),
+        );
+        if self.folder_preview.loading {
+            col = col.child(div().text_sm().text_color(p.text_secondary).child(crate::t!("Yükleniyor…")));
+        } else if self.folder_preview.failed {
+            col = col.child(div().text_sm().text_color(p.text_secondary).child(crate::t!("Klasör açılamadı")));
+        } else if self.folder_preview.entries.is_empty() {
+            col = col.child(div().text_sm().text_color(p.text_secondary).child(crate::t!("Bu klasör boş")));
+        } else {
+            let header = format!(
+                "{} — {}{}",
+                crate::t!("Folder contents"),
+                crate::i18n::items(self.folder_preview.entries.len()),
+                if self.folder_preview.truncated { "+" } else { "" },
+            );
+            col = col.child(div().text_xs().text_color(p.text_secondary).child(header));
+            let rows = self.folder_preview.entries.iter().map(|e| {
+                let dir = e.is_dir();
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .h(px(24.))
+                    .text_xs()
+                    .child(Icon::new(if dir { L::Folder } else { L::File }).size(px(13.)).text_color(p.text_secondary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(crate::rtl::display_text(e.shown())),
+                    )
+                    .children((!dir).then(|| {
+                        div()
+                            .text_color(p.text_tertiary)
+                            .child(rf_core::format::size(e.size))
+                    }))
+            });
+            col = col.child(v_flex().w_full().gap(px(1.)).children(rows));
+        }
+        col.into_any_element()
     }
 
     /// The rows drawn (and walked by Up/Down): the path row and the listed others (`listed`).
@@ -868,7 +1031,11 @@ impl Render for CommandPalette {
                 d.child(div().p_3().text_sm().text_color(p.text_secondary).child(none))
             });
         let body: AnyElement = if preview_open {
-            let preview = self.preview.clone().expect("preview_open requires a preview entity");
+            let preview: AnyElement = if self.folder_preview.path.is_some() {
+                self.render_folder_preview(&p)
+            } else {
+                self.preview.clone().expect("preview_open requires a preview entity").into_any_element()
+            };
             h_flex()
                 .w_full()
                 .gap_3()
@@ -983,6 +1150,16 @@ mod tests {
         assert!(!is_preview_shortcut(&key("ctrl-alt-space")));
         let list = commands();
         assert!(list.iter().any(|c| c.label == crate::i18n::t("Search files…") && c.keys == "Ctrl+Shift+E" && c.special == super::CmdSpecial::EnterSearch));
+
+        let mut entries = vec![
+            rf_core::Entry::new("zeta.txt", rf_core::EntryKind::File, 10, 0, 0, 0),
+            rf_core::Entry::new("beta", rf_core::EntryKind::Dir, 0, 0, 0, 0),
+            rf_core::Entry::new("Alpha.txt", rf_core::EntryKind::File, 10, 0, 0, 0),
+            rf_core::Entry::new("alpha", rf_core::EntryKind::Dir, 0, 0, 0, 0),
+        ];
+        super::sort_folder_entries(&mut entries);
+        let order: Vec<&str> = entries.iter().map(rf_core::Entry::shown).collect();
+        assert_eq!(order, ["alpha", "beta", "Alpha.txt", "zeta.txt"]);
     }
 
     #[test]
