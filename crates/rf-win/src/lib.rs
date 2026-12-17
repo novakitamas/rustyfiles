@@ -74,6 +74,7 @@ pub mod listing;
 pub mod localized;
 pub mod mft;
 pub mod nameindex;
+pub mod search_engine;
 pub mod netprobe;
 pub mod organize;
 pub mod osver;

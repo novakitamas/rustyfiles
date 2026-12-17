@@ -10,6 +10,7 @@ pub mod hotkey;
 pub mod media_duration;
 pub mod tr;
 pub mod namefilter;
+pub mod search_query;
 pub mod navtree;
 pub mod openrules;
 pub mod organize;

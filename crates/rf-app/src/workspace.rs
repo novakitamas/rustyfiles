@@ -3544,7 +3544,7 @@ impl Workspace {
             self.active_view().update(cx, |v, cx| v.cancel_rename(window, cx));
         }
         let folders = match mode {
-            PaletteMode::Commands { with_folders: false } => Vec::new(),
+            PaletteMode::Commands { with_folders: false } | PaletteMode::Search => Vec::new(),
             _ => crate::folder_history::snapshot(),
         };
         // the tab search: this window's open tabs, then the closed ones, the last closed first
@@ -3580,6 +3580,13 @@ impl Workspace {
                 PaletteEvent::Navigate(p) => {
                     if let Some(loc) = parse_location(&p.to_string_lossy()) {
                         this.navigate(loc, window, cx);
+                    }
+                }
+                PaletteEvent::OpenPath { path, is_dir } => {
+                    if *is_dir {
+                        this.navigate(Location::Path(path.clone()), window, cx);
+                    } else {
+                        crate::folder_view::open_in_background(path.clone(), cx);
                     }
                 }
                 PaletteEvent::Tab { closed: false, id } => {
@@ -11067,6 +11074,7 @@ impl Render for Workspace {
                 this.toggle_palette(crate::command_palette::PaletteMode::Folders, window, cx)
             }))
             .on_action(cx.listener(|this, _: &SearchTabs, window, cx| this.toggle_palette(crate::command_palette::PaletteMode::Tabs, window, cx)))
+            .on_action(cx.listener(|this, _: &SearchFiles, window, cx| this.toggle_palette(crate::command_palette::PaletteMode::Search, window, cx)))
             .on_action(cx.listener(|this, _: &QuickJump, window, cx| this.toggle_quick_jump(window, cx)))
             .on_action(cx.listener(|this, _: &GoSettings, window, cx| this.navigate(Location::Settings, window, cx)))
             .on_action(cx.listener(|this, _: &GoRecycleBin, window, cx| this.navigate(Location::RecycleBin, window, cx)))

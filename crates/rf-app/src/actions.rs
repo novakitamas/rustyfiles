@@ -88,6 +88,8 @@ gpui_kit::actions!(
         ToggleCommandPalette,
         SearchFolderHistory,
         SearchTabs,
+        /// The whole-disk file search (`search ` in F1, Ctrl+Shift+E).
+        SearchFiles,
         QuickJump,
         GoSettings,
         GoRecycleBin,
@@ -403,6 +405,7 @@ fn bind(cx: &mut App) {
         KeyBinding::new("f1", ToggleCommandPalette, None),
         KeyBinding::new("ctrl-p", SearchFolderHistory, None),
         KeyBinding::new("ctrl-shift-a", SearchTabs, None),
+        KeyBinding::new("ctrl-shift-e", SearchFiles, None),
         KeyBinding::new("ctrl-g", QuickJump, None),
         KeyBinding::new("ctrl-,", GoSettings, None),
         KeyBinding::new("ctrl-t", NewTab, None),

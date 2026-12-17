@@ -1,8 +1,13 @@
 //! Command palette (Ctrl+Shift+P / F1): fuzzy-filter every command and the folders visited before (`folder_history`, unless
 //! `palette_folder_history` is off), or type a path to jump. Opened by Ctrl+P (`SearchFolderHistory`) it lists past folders only;
-//! opened by Ctrl+Shift+A (`SearchTabs`) the window's open tabs and the ones closed recently (issue 79, as FilePilot's tab search).
+//! opened by Ctrl+Shift+A (`SearchTabs`) the window's open tabs and the ones closed recently (issue 79, as FilePilot's tab search);
+//! its Search command (or Ctrl+Shift+E, `SearchFiles`) switches in place to the live whole-disk file search, with the visible
+//! `search ` prefix typed into the same field and filters such as `type:`, `ext:`, `is:` and `folder:`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -13,16 +18,29 @@ use gpui_kit::*;
 use crate::actions::*;
 use crate::theme::{self, Palette};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CmdSpecial {
+    Run,
+    EnterSearch,
+}
+
 struct Cmd {
     label: &'static str,
     keys: &'static str,
     icon: L,
     action: fn() -> Box<dyn Action>,
+    special: CmdSpecial,
 }
 
 macro_rules! cmd {
     ($label:expr, $keys:expr, $icon:expr, $act:expr) => {
-        Cmd { label: crate::i18n::t($label), keys: $keys, icon: $icon, action: || Box::new($act) }
+        Cmd { label: crate::i18n::t($label), keys: $keys, icon: $icon, action: || Box::new($act), special: CmdSpecial::Run }
+    };
+}
+
+macro_rules! cmd_search {
+    ($label:expr, $keys:expr, $icon:expr, $act:expr) => {
+        Cmd { label: crate::i18n::t($label), keys: $keys, icon: $icon, action: || Box::new($act), special: CmdSpecial::EnterSearch }
     };
 }
 
@@ -82,6 +100,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Klasör takma adına git", "@", L::AtSign, GoToFolderAlias),
         cmd!("Geçmiş klasörlerde ara", "Ctrl+P", L::Clock, SearchFolderHistory),
         cmd!("Sekmelerde ara", "Ctrl+Shift+A", L::PanelTop, SearchTabs),
+        cmd_search!("Search files…", "Ctrl+Shift+E", L::Search, SearchFiles),
         cmd!("Quick jump", "Ctrl+G", L::FolderOpen, QuickJump),
         cmd!("Sağa döndür", "", L::RotateCwSquare, RotateRight),
         cmd!("Sola döndür", "", L::RotateCcwSquare, RotateLeft),
@@ -154,6 +173,8 @@ pub enum PaletteEvent {
     Dismiss,
     Run(Box<dyn Action>),
     Navigate(PathBuf),
+    /// Open a file or go to a folder from the F1 file search.
+    OpenPath { path: PathBuf, is_dir: bool },
     /// A tab of the tab search: an open one to switch to, or a closed one to open again (`TabEntry::id`).
     Tab { closed: bool, id: usize },
 }
@@ -180,6 +201,8 @@ pub enum PaletteMode {
     Folders,
     /// The window's tabs, open and recently closed (Ctrl+Shift+A).
     Tabs,
+    /// Instant whole-disk file search (`search ...`), entered from F1's Search command or Ctrl+Shift+E.
+    Search,
 }
 
 /// One row under the typed path's row.
@@ -190,10 +213,29 @@ enum Row {
     Folder(PathBuf),
     /// An index into `tabs`.
     Tab(usize),
+    /// An index into `search.hits`.
+    Search(usize),
 }
 
-/// How many rows are listed under the typed path's row. The tab search lists every tab and shows this many at a time, the rest
-/// by scrolling (issue 79: "it can only display a maximum of 12 tabs ... add a scrollbar").
+#[derive(Default)]
+struct SearchState {
+    hits: Vec<rf_win::search_engine::SearchHit>,
+    pending: bool,
+    generation: u64,
+    cancel: Option<Arc<AtomicBool>>,
+    parsed: Option<rf_core::search_query::ParsedQuery>,
+    ready_roots: usize,
+    building_roots: usize,
+    failed_roots: usize,
+    index_available: bool,
+    scope_not_indexed: bool,
+    truncated: bool,
+    elapsed: Duration,
+    warnings: Vec<rf_core::search_query::QueryWarning>,
+}
+
+/// How many rows are listed under the typed path's row. The tab search and file search list every tab or hit and show this many at a
+/// time, the rest by scrolling (issue 79: "it can only display a maximum of 12 tabs ... add a scrollbar").
 const VISIBLE: usize = 12;
 /// A row's height and the gap between two rows.
 const ROW_H: f32 = 34.;
@@ -211,14 +253,38 @@ pub struct CommandPalette {
     filtered: Vec<Row>,
     path: Option<PathBuf>,
     selected: usize,
-    /// The list's scroll place (the tab search's list can be longer than what shows).
+    /// The list's scroll place (the tab search and file search can be longer than what shows).
     scroll: ScrollHandle,
+    search: SearchState,
     _sub: Subscription,
 }
 
-/// How many of the matching rows a mode lists: every tab, [`VISIBLE`] of anything else.
+impl Drop for CommandPalette {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.search.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// How many of the matching rows a mode lists: every tab and every search hit (scrolling), [`VISIBLE`] of anything else.
 fn listed(mode: PaletteMode, matching: usize) -> usize {
-    if mode == PaletteMode::Tabs { matching } else { matching.min(VISIBLE) }
+    if matches!(mode, PaletteMode::Tabs | PaletteMode::Search) { matching } else { matching.min(VISIBLE) }
+}
+
+/// The query text after the palette's visible `search ` prefix.
+fn search_query_text(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    if trimmed.get(..6).is_some_and(|head| head.eq_ignore_ascii_case("search")) {
+        let rest = &trimmed[6..];
+        if rest.is_empty() {
+            return "";
+        }
+        if rest.chars().next().is_some_and(char::is_whitespace) {
+            return rest.trim_start();
+        }
+    }
+    raw.trim()
 }
 
 /// How well `label` matches the lowercase query `q`: a substring (earlier is better), else its letters in order (fewer gaps is
@@ -285,7 +351,7 @@ fn filter_tabs(tabs: &[TabEntry], q: &str) -> Vec<Row> {
 
 fn filter(mode: PaletteMode, cmds: &[Cmd], folders: &[crate::folder_history::Visit], query: &str) -> Vec<Row> {
     let q = query.trim().to_lowercase();
-    let cmds = if matches!(mode, PaletteMode::Folders | PaletteMode::Tabs) { &[][..] } else { cmds };
+    let cmds = if matches!(mode, PaletteMode::Folders | PaletteMode::Tabs | PaletteMode::Search) { &[][..] } else { cmds };
     let mut by_cmd: Vec<(i32, usize)> = cmds.iter().enumerate().filter_map(|(i, c)| score(c.label, &q).map(|s| (s, i))).collect();
     by_cmd.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let by_folder: Vec<(i32, PathBuf)> = match mode {
@@ -294,7 +360,7 @@ fn filter(mode: PaletteMode, cmds: &[Cmd], folders: &[crate::folder_history::Vis
         }
         PaletteMode::Commands { .. } => Vec::new(),
         PaletteMode::Folders => crate::folder_history::rank(folders, &q).into_iter().map(|(s, v)| (s, v.path.clone())).collect(),
-        PaletteMode::Tabs => Vec::new(),
+        PaletteMode::Tabs | PaletteMode::Search => Vec::new(),
     };
     // both lists are best first: merge them by how well they match
     let mut out = Vec::with_capacity(by_cmd.len() + by_folder.len());
@@ -322,22 +388,67 @@ impl CommandPalette {
             PaletteMode::Commands { .. } => crate::t!("Komut ara veya yol yaz…"),
             PaletteMode::Folders => crate::t!("Geçmiş klasörlerde ara…"),
             PaletteMode::Tabs => crate::t!("Sekmelerde ara…"),
+            PaletteMode::Search => crate::t!("Search files and folders…"),
         };
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
-        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| match ev {
+        let initial = (mode == PaletteMode::Search).then_some("search ");
+        let input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(hint);
+            if let Some(text) = initial {
+                s.set_value(text, window, cx);
+            }
+            s
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => this.refilter(cx),
-            InputEvent::PressEnter { .. } => this.run_selected(cx),
+            InputEvent::PressEnter { .. } => this.run_selected(window, cx),
             _ => {}
         });
-        input.update(cx, |s, cx| s.focus(window, cx));
-        let cmds = if matches!(mode, PaletteMode::Folders | PaletteMode::Tabs) { Vec::new() } else { offered(commands(), terminal) };
-        let mut this = Self { input, mode, cmds, folders, tabs, filtered: Vec::new(), path: None, selected: 0, scroll: ScrollHandle::new(), _sub: sub };
+        input.update(cx, |s, cx| {
+            if mode == PaletteMode::Search {
+                s.set_selected_range(7..7, cx);
+            }
+            s.focus(window, cx);
+        });
+        let cmds = if matches!(mode, PaletteMode::Folders | PaletteMode::Tabs | PaletteMode::Search) { Vec::new() } else { offered(commands(), terminal) };
+        let mut this = Self {
+            input,
+            mode,
+            cmds,
+            folders,
+            tabs,
+            filtered: Vec::new(),
+            path: None,
+            selected: 0,
+            scroll: ScrollHandle::new(),
+            search: SearchState::default(),
+            _sub: sub,
+        };
         this.refilter(cx);
         this
     }
 
+    fn enter_search_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = PaletteMode::Search;
+        self.path = None;
+        self.filtered.clear();
+        self.selected = 0;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.input.update(cx, |s, cx| {
+            s.set_value("search ", window, cx);
+            s.set_selected_range(7..7, cx);
+            s.focus(window, cx);
+        });
+        self.refilter(cx);
+        cx.notify();
+    }
+
     fn refilter(&mut self, cx: &mut Context<Self>) {
         let raw = self.input.read(cx).value().to_string();
+        if self.mode == PaletteMode::Search {
+            self.path = None;
+            self.search_for(&raw, cx);
+            return;
+        }
         // (the tab search takes no typed path)
         self.path = as_path(&raw).filter(|_| self.mode != PaletteMode::Tabs).map(|_| PathBuf::from(raw.trim().trim_matches('"')));
         self.filtered = if self.mode == PaletteMode::Tabs { filter_tabs(&self.tabs, &raw.trim().to_lowercase()) } else { filter(self.mode, &self.cmds, &self.folders, &raw) };
@@ -346,12 +457,120 @@ impl CommandPalette {
         cx.notify();
     }
 
+    fn search_for(&mut self, raw: &str, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.search.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.search.generation = self.search.generation.wrapping_add(1);
+        let generation = self.search.generation;
+        let parsed = rf_core::search_query::parse(search_query_text(raw));
+        let blank = parsed.is_blank();
+        self.search.warnings = parsed.warnings.clone();
+        self.search.parsed = Some(parsed.clone());
+        self.search.hits.clear();
+        self.filtered.clear();
+        self.search.pending = false;
+        self.search.ready_roots = 0;
+        self.search.building_roots = 0;
+        self.search.failed_roots = 0;
+        self.search.index_available = false;
+        self.search.scope_not_indexed = false;
+        self.search.truncated = false;
+        self.search.elapsed = Duration::ZERO;
+        self.selected = 0;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        if blank {
+            cx.notify();
+            return;
+        }
+        let include_hidden = cx.global::<crate::settings::Settings>().show_hidden;
+        let request = rf_win::search_engine::SearchRequest { query: parsed, include_hidden, max_results: 200 };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search.cancel = Some(cancel.clone());
+        self.search.pending = true;
+        cx.spawn(async move |this, cx| {
+            let token = cancel.clone();
+            let response = cx.background_spawn(async move { rf_win::search_engine::search(&request, &token) }).await;
+            let _ = this.update(cx, |pal, cx| pal.apply_search(generation, response, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply_search(&mut self, generation: u64, response: rf_win::search_engine::SearchResponse, cx: &mut Context<Self>) {
+        if generation != self.search.generation || self.mode != PaletteMode::Search || response.cancelled {
+            return;
+        }
+        self.search.pending = false;
+        self.search.cancel = None;
+        self.search.hits = response.hits;
+        self.search.ready_roots = response.ready_roots;
+        self.search.building_roots = response.building_roots;
+        self.search.failed_roots = response.failed_roots;
+        self.search.index_available = response.index_available;
+        self.search.scope_not_indexed = response.scope_not_indexed;
+        self.search.truncated = response.truncated;
+        self.search.elapsed = response.elapsed;
+        self.filtered = (0..self.search.hits.len()).map(Row::Search).collect();
+        self.selected = 0;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    fn search_empty(&self, p: &Palette) -> AnyElement {
+        let blank = self.search.parsed.as_ref().is_none_or(rf_core::search_query::ParsedQuery::is_blank);
+        let mut out = div().p_3().flex().flex_col().gap_1().text_sm().text_color(p.text_secondary);
+        if blank {
+            out = out
+                .child(div().child(crate::t!("Type a name to search indexed drives instantly.")))
+                .child(div().text_xs().child(crate::t!("Filters: type:image  ext:png,jpg  is:folder  folder: local")));
+        } else if self.search.pending {
+            out = out.child(div().child(crate::t!("Searching…")));
+        } else if self.search.scope_not_indexed {
+            out = out.child(div().child(crate::t!("This folder is not in the file search index.")));
+        } else if self.search.ready_roots == 0 {
+            let msg = if self.search.building_roots > 0 {
+                crate::t!("The file search index is still building…")
+            } else if self.search.failed_roots > 0 {
+                crate::t!("The file search index could not be built for these drives.")
+            } else if self.search.index_available {
+                crate::t!("No indexed drives match this search filter.")
+            } else {
+                crate::t!("Turn on the name index in Settings to search all drives.")
+            };
+            out = out.child(div().child(msg));
+        } else {
+            out = out.child(div().child(crate::t!("No matching files or folders")));
+        }
+        if !self.search.warnings.is_empty() {
+            out = out.child(div().text_xs().text_color(p.danger).child(crate::t!("Some filters were ignored or have an unknown value.")));
+        }
+        out.into_any_element()
+    }
+
+    fn search_footer(&self, p: &Palette) -> AnyElement {
+        let mut text = if self.search.pending {
+            crate::t!("Searching…").to_string()
+        } else {
+            format!("{} · {} ms", crate::i18n::items(self.search.hits.len()), self.search.elapsed.as_millis())
+        };
+        if self.search.truncated {
+            text.push_str(" · ");
+            text.push_str(crate::t!("More results are not shown"));
+        }
+        if self.search.building_roots > 0 {
+            text.push_str(" · ");
+            text.push_str(crate::t!("Index is building for some drives"));
+        }
+        div().px_3().pb_1().text_xs().text_color(p.text_tertiary).child(text).into_any_element()
+    }
+
     /// The rows drawn (and walked by Up/Down): the path row and the listed others (`listed`).
     fn rows(&self) -> usize {
         listed(self.mode, self.filtered.len()) + usize::from(self.path.is_some())
     }
 
-    fn run_selected(&mut self, cx: &mut Context<Self>) {
+    fn run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut ix = self.selected;
         if let Some(p) = &self.path {
             if ix == 0 {
@@ -361,8 +580,19 @@ impl CommandPalette {
             ix -= 1;
         }
         match self.filtered.get(ix) {
-            Some(Row::Cmd(ci)) => cx.emit(PaletteEvent::Run((self.cmds[*ci].action)())),
+            Some(Row::Cmd(ci)) => {
+                if self.cmds[*ci].special == CmdSpecial::EnterSearch {
+                    self.enter_search_mode(window, cx);
+                } else {
+                    cx.emit(PaletteEvent::Run((self.cmds[*ci].action)()));
+                }
+            }
             Some(Row::Folder(p)) => cx.emit(PaletteEvent::Navigate(p.clone())),
+            Some(Row::Search(hi)) => {
+                if let Some(hit) = self.search.hits.get(*hi) {
+                    cx.emit(PaletteEvent::OpenPath { path: hit.path.clone(), is_dir: hit.is_dir });
+                }
+            }
             Some(Row::Tab(ti)) => {
                 let t = &self.tabs[*ti];
                 cx.emit(PaletteEvent::Tab { closed: t.closed, id: t.id })
@@ -400,9 +630,9 @@ impl CommandPalette {
                         .child(keys),
                 )
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.selected = ix;
-                this.run_selected(cx);
+                this.run_selected(window, cx);
             }))
             .into_any_element()
     }
@@ -436,6 +666,11 @@ impl Render for CommandPalette {
                     rf_core::history::display_name(&path),
                     path.to_string_lossy().into_owned().into(),
                 ),
+                Row::Search(hi) => {
+                    let hit = &self.search.hits[hi];
+                    let detail = hit.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                    (if hit.is_dir { L::Folder } else { L::File }, hit.name.clone(), detail.into())
+                }
                 // (a closed tab says so before its place)
                 Row::Tab(ti) => {
                     let t = &self.tabs[ti];
@@ -507,7 +742,11 @@ impl Render for CommandPalette {
                                 crate::text_menu::input(&self.input)
                                     .appearance(false)
                                     .prefix(
-                                        Icon::new(if self.mode == PaletteMode::Folders { L::Clock } else { L::Command })
+                                        Icon::new(match self.mode {
+                                            PaletteMode::Folders => L::Clock,
+                                            PaletteMode::Search => L::Search,
+                                            _ => L::Command,
+                                        })
                                             .size(px(14.))
                                             .text_color(p.text_secondary),
                                     ),
@@ -516,12 +755,17 @@ impl Render for CommandPalette {
                     .child(div().relative().child(list).when(scrolls, |d| {
                         d.child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll).id("palette-scrollbar").mode(gpui_kit::component::scroll::ScrollbarMode::Always))
                     }))
+                    .when(self.mode == PaletteMode::Search && self.rows() > 0, |d| d.child(self.search_footer(&p)))
                     .when(self.rows() == 0, |d| {
+                        if self.mode == PaletteMode::Search {
+                            return d.child(self.search_empty(&p));
+                        }
                         let none = match self.mode {
                             PaletteMode::Commands { .. } => crate::t!("Eşleşen komut yok"),
                             PaletteMode::Folders if self.folders.is_empty() => crate::t!("Henüz gezilen klasör yok"),
                             PaletteMode::Folders => crate::t!("Eşleşen klasör yok"),
                             PaletteMode::Tabs => crate::t!("Eşleşen sekme yok"),
+                            PaletteMode::Search => unreachable!(),
                         };
                         d.child(div().p_3().text_sm().text_color(p.text_secondary).child(none))
                     }),
@@ -539,8 +783,21 @@ mod tests {
         use super::{VISIBLE, listed};
         assert_eq!(listed(PaletteMode::Tabs, 40), 40);
         assert_eq!(listed(PaletteMode::Tabs, 3), 3);
+        assert_eq!(listed(PaletteMode::Search, 40), 40);
         assert_eq!(listed(PaletteMode::Folders, 40), VISIBLE);
         assert_eq!(listed(PaletteMode::Commands { with_folders: true }, 40), VISIBLE);
+    }
+
+    #[test]
+    fn the_search_mode_strips_its_visible_prefix_and_the_f1_command_is_there() {
+        use super::search_query_text;
+        assert_eq!(search_query_text("search report"), "report");
+        assert_eq!(search_query_text("SEARCH   folder: local  type:image"), "folder: local  type:image");
+        assert_eq!(search_query_text("search"), "");
+        assert_eq!(search_query_text("report"), "report");
+        assert_eq!(search_query_text("ğğğğ"), "ğğğğ", "a non-ASCII query never slices inside a character");
+        let list = commands();
+        assert!(list.iter().any(|c| c.label == crate::i18n::t("Search files…") && c.keys == "Ctrl+Shift+E" && c.special == super::CmdSpecial::EnterSearch));
     }
 
     #[test]

@@ -1060,6 +1060,153 @@ impl Index {
         Some(hits.into_iter().take(max).map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect())
     }
 
+    /// Search with an engine-provided name predicate and node filters (multiple terms, types/extensions, folder/file
+    /// restriction). `rank(name)` returns `Some(score)` for a name that passes the name-side filters or `None`; without
+    /// `rank` every name is kept (score 0). This scans each distinct name once and each node once, skipping folders when
+    /// `folders_excluded`, and stops early when `cancel` is set. Returns `None` when `under` is outside the index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_filtered(
+        &self,
+        under: Option<&Path>,
+        include_hidden: bool,
+        dirs_only: bool,
+        files_only: bool,
+        folders_excluded: bool,
+        keep_all_names: bool,
+        max: usize,
+        rank: Option<&(dyn Fn(&str) -> Option<i32> + Sync)>,
+        cancel: &AtomicBool,
+    ) -> Option<Vec<(i32, PathBuf, bool)>> {
+        if dirs_only && (files_only || folders_excluded) {
+            return Some(Vec::new());
+        }
+        let under = match under {
+            Some(p) => {
+                if p.ancestors().take_while(|a| a.starts_with(&self.root) && *a != self.root.as_path()).any(skipped) {
+                    return None;
+                }
+                Some(self.node_of(p)?)
+            }
+            None => None,
+        };
+        if max == 0 || cancel.load(Ordering::Relaxed) {
+            return Some(Vec::new());
+        }
+        let names = self.names.len();
+        let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 16);
+        let mut kept = vec![0u64; names.div_ceil(64)];
+        let mut score_of: Option<HashMap<u32, i32>> = None;
+        if let Some(rank) = rank {
+            // Score each distinct name once (the caller's predicate does all name-side filters and terms).
+            let per = names.div_ceil(threads).max(1);
+            let chunks: Vec<(usize, usize)> = (0..names).step_by(per).map(|lo| (lo, (lo + per).min(names))).collect();
+            let parts: Vec<Vec<(i32, u32)>> = std::thread::scope(|s| {
+                let handles: Vec<_> = chunks
+                    .into_iter()
+                    .map(|(lo, hi)| {
+                        let names = &self.names;
+                        s.spawn(move || {
+                            let mut out = Vec::new();
+                            for k in lo..hi {
+                                if cancel.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let name = std::str::from_utf8(names.get(k as u32)).unwrap_or("");
+                                if let Some(sc) = rank(name) {
+                                    out.push((sc, k as u32));
+                                }
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            });
+            if cancel.load(Ordering::Relaxed) {
+                return Some(Vec::new());
+            }
+            let mut scored: Vec<(i32, u32)> = parts.into_iter().flatten().collect();
+            if scored.is_empty() {
+                return Some(Vec::new());
+            }
+            if keep_all_names {
+                for &(_, k) in &scored {
+                    kept[k as usize / 64] |= 1 << (k % 64);
+                }
+            } else {
+                const KEEP_NAMES: usize = 600;
+                scored.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                scored.truncate(KEEP_NAMES);
+                let mut map: HashMap<u32, i32> = HashMap::with_capacity(scored.len());
+                for (sc, k) in &scored {
+                    map.insert(*k, *sc);
+                    kept[*k as usize / 64] |= 1 << (*k % 64);
+                }
+                score_of = Some(map);
+            }
+        } else {
+            kept.fill(u64::MAX);
+        }
+        let n = self.parent.len();
+        let per = n.div_ceil(threads).max(1);
+        let found = Mutex::new(Vec::<(i32, u32, u32)>::new());
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let (lo, hi) = (t * per, ((t + 1) * per).min(n));
+                if lo >= hi {
+                    break;
+                }
+                let (found, score_of, kept) = (&found, &score_of, &kept);
+                s.spawn(move || {
+                    // Keep at most `max` best entries per worker (the union holds the overall best): a filter-only
+                    // query such as `folder: local` must not collect millions of paths only to throw them away.
+                    let mut best: std::collections::BinaryHeap<(std::cmp::Reverse<i32>, u32, u32)> =
+                        std::collections::BinaryHeap::with_capacity(max);
+                    for i in lo.max(1)..hi {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let f = self.flags[i];
+                        if f & REMOVED != 0 {
+                            continue;
+                        }
+                        let is_dir = f & DIR != 0;
+                        if (is_dir && (files_only || folders_excluded)) || (!is_dir && dirs_only) {
+                            continue;
+                        }
+                        let id = self.name_id[i];
+                        if kept.get(id as usize / 64).is_none_or(|w| w >> (id % 64) & 1 == 0) {
+                            continue;
+                        }
+                        let sc = match &score_of {
+                            Some(map) => match map.get(&id) {
+                                Some(&sc) => sc,
+                                None => continue,
+                            },
+                            None => 0,
+                        };
+                        if self.valid(i as u32, include_hidden, under) {
+                            let key = (std::cmp::Reverse(sc), self.depth(i as u32), i as u32);
+                            if best.len() < max {
+                                best.push(key);
+                            } else if best.peek().is_some_and(|worst| key < *worst) {
+                                best.pop();
+                                best.push(key);
+                            }
+                        }
+                    }
+                    found.lock().unwrap().extend(best.into_iter().map(|(std::cmp::Reverse(sc), depth, id)| (sc, depth, id)));
+                });
+            }
+        });
+        if cancel.load(Ordering::Relaxed) {
+            return Some(Vec::new());
+        }
+        let mut hits = found.into_inner().unwrap();
+        hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        Some(hits.into_iter().take(max).map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect())
+    }
+
     fn depth(&self, mut i: u32) -> u32 {
         let mut d = 0;
         while i != 0 && i != NONE {
@@ -2131,6 +2278,46 @@ mod tests {
         let dirs = ix.search_ranked_entries("notes", None, false, true, 10, &rank).unwrap();
         assert_eq!(dirs.len(), 1);
         assert!(dirs[0].1.ends_with("notes_dir") && dirs[0].2);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn filtered_search_combines_terms_extensions_and_folder_flags() {
+        let root = tree("filtered");
+        let ix = Index::build(&root, &AtomicBool::new(false));
+        let cancel = AtomicBool::new(false);
+        let term = crate::search::Matcher::new("rapor");
+        let rank_term = |name: &str| term.is_match(name).then_some(100);
+        let all = ix.search_filtered(None, false, false, false, false, false, 100, Some(&rank_term), &cancel).unwrap();
+        assert_eq!(names(&all.iter().map(|(_, p, _)| p.clone()).collect::<Vec<_>>()), ["RAPOR eski.docx", "Rapor.pdf"]);
+        let pdf = rf_core::namefilter::parse("ext:pdf");
+        let rank_pdf = |name: &str| pdf.ext_ok(name).then_some(10);
+        let only_pdf = ix.search_filtered(None, false, false, true, true, false, 100, Some(&rank_pdf), &cancel).unwrap();
+        assert_eq!(only_pdf.len(), 1);
+        assert!(only_pdf[0].1.ends_with("Rapor.pdf") && !only_pdf[0].2, "extension filters skip folders and keep files");
+        let any = |_: &str| Some(1);
+        let dirs = ix.search_filtered(None, false, true, false, false, true, 100, Some(&any), &cancel).unwrap();
+        assert!(!dirs.is_empty() && dirs.iter().all(|(_, _, is_dir)| *is_dir));
+        let under = root.join("Proje");
+        let narrowed = ix.search_filtered(Some(&under), false, false, false, false, true, 100, Some(&any), &cancel).unwrap();
+        assert!(narrowed.iter().all(|(_, p, _)| p.starts_with(&under)));
+        let stopped = AtomicBool::new(true);
+        assert!(ix.search_filtered(None, false, false, false, false, true, 100, Some(&any), &stopped).unwrap().is_empty(), "a cancelled scan returns no hits");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn filtered_search_caps_results_and_can_skip_the_name_pass() {
+        let root = tree("filtered-cap");
+        let ix = Index::build(&root, &AtomicBool::new(false));
+        let cancel = AtomicBool::new(false);
+        let found = ix.search_filtered(None, false, false, false, false, true, 2, None, &cancel).unwrap();
+        assert_eq!(found.len(), 2, "never more than `max`, even when every name is kept");
+        assert!(found.iter().all(|(sc, _, _)| *sc == 0), "without a rank closure every hit has score 0");
+        let folders = ix.search_filtered(None, false, true, false, false, true, 50, None, &cancel).unwrap();
+        assert!(folders.len() >= 2 && folders.iter().all(|(_, _, is_dir)| *is_dir));
+        let files = ix.search_filtered(None, false, false, true, false, true, 50, None, &cancel).unwrap();
+        assert!(files.iter().all(|(_, _, is_dir)| !*is_dir));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

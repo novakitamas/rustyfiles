@@ -674,6 +674,50 @@ pub fn search_ranked_entries(
     ix.as_ref()?.search_ranked_entries(pattern, Some(under), include_hidden, dirs_only, max, rank)
 }
 
+/// Search roots with state and whether each is a local fixed-style root or a mapped network root.
+pub fn search_roots() -> Vec<(PathBuf, State, bool, bool)> {
+    let g = service().lock();
+    let Some(s) = g.as_ref() else { return Vec::new() };
+    s.slots
+        .iter()
+        .map(|slot| {
+            let state = match slot.state.load(Ordering::Relaxed) {
+                x if x == State::Ready as u8 => State::Ready,
+                x if x == State::Failed as u8 => State::Failed,
+                _ => State::Building,
+            };
+            let local = !slot.network && !slot.cloud;
+            (slot.root.clone(), state, local, slot.network)
+        })
+        .collect()
+}
+
+/// [`crate::nameindex::Index::search_filtered`] on the ready root `root`: `None` when that root has no ready index.
+#[allow(clippy::too_many_arguments)]
+pub fn search_filtered_root(
+    root: &Path,
+    under: Option<&Path>,
+    include_hidden: bool,
+    dirs_only: bool,
+    files_only: bool,
+    folders_excluded: bool,
+    keep_all_names: bool,
+    max: usize,
+    rank: Option<&(dyn Fn(&str) -> Option<i32> + Sync)>,
+    cancel: &AtomicBool,
+) -> Option<Vec<(i32, PathBuf, bool)>> {
+    let slot = {
+        let g = service().lock();
+        let s = g.as_ref()?;
+        s.slots.iter().find(|s| s.root == root).cloned()?
+    };
+    if slot.state.load(Ordering::Relaxed) != State::Ready as u8 {
+        return None;
+    }
+    let ix = slot.index.try_read_for(SEARCH_WAIT)?;
+    ix.as_ref()?.search_filtered(under, include_hidden, dirs_only, files_only, folders_excluded, keep_all_names, max, rank, cancel)
+}
+
 /// (root, state, live entries, bytes in memory) per root.
 pub fn status() -> Vec<(PathBuf, State, usize, usize)> {
     let g = service().lock();
