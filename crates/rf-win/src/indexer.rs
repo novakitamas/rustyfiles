@@ -742,6 +742,7 @@ pub fn search_filtered_root(
     keep_all_names: bool,
     max: usize,
     rank: Option<crate::nameindex::NameRank<'_>>,
+    hints: Option<&crate::nameindex::NameHints>,
     required_paths: &[String],
     excluded_paths: &[String],
     cancel: &AtomicBool,
@@ -755,7 +756,7 @@ pub fn search_filtered_root(
         return None;
     }
     let ix = slot.index.try_read_for(SEARCH_WAIT)?;
-    ix.as_ref()?.search_filtered(
+    ix.as_ref()?.search_filtered_with_hints(
         under,
         include_hidden,
         dirs_only,
@@ -764,6 +765,7 @@ pub fn search_filtered_root(
         keep_all_names,
         max,
         rank,
+        hints,
         required_paths,
         excluded_paths,
         cancel,

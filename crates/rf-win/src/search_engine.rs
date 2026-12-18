@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use rayon::prelude::*;
+
 use rf_core::search_query::{FolderScope, ParsedQuery, QueryPlan};
 
 use crate::indexer::{self, State};
@@ -444,6 +446,7 @@ pub fn search(request: &SearchRequest, cancel: &AtomicBool) -> SearchResponse {
     let rank = |name: &str| -> Option<i32> { plan.match_name(name) };
     let name_filter_needed = query.has_name_filter();
     let rank_fn: Option<crate::nameindex::NameRank<'_>> = name_filter_needed.then_some(&rank);
+    let hints = crate::nameindex::NameHints::from_query(query);
 
     let max = if request.max_results == 0 { usize::MAX } else { request.max_results };
     let fetch = max.saturating_add(1);
@@ -475,6 +478,7 @@ pub fn search(request: &SearchRequest, cancel: &AtomicBool) -> SearchResponse {
             keep_all_names,
             fetch,
             rank_fn,
+            Some(&hints),
             &query.path_terms,
             &query.excluded_path_terms,
             cancel,
@@ -539,17 +543,33 @@ pub fn search(request: &SearchRequest, cancel: &AtomicBool) -> SearchResponse {
     response
 }
 
+struct SortableHit {
+    score: i32,
+    depth: u32,
+    key_start: usize,
+    key_len: usize,
+    path: PathBuf,
+    is_dir: bool,
+}
+
+fn cmp_ranked(a: &SortableHit, b: &SortableHit, key_pool: &[u8]) -> std::cmp::Ordering {
+    b.score.cmp(&a.score).then_with(|| a.depth.cmp(&b.depth)).then_with(|| {
+        key_pool[a.key_start..a.key_start + a.key_len].cmp(&key_pool[b.key_start..b.key_start + b.key_len])
+    })
+}
+
+/// Sorts ranked hits on all cores; large lists use Rayon's parallel unstable sort.
+fn parallel_sort_ranked(ranked: &mut [SortableHit], key_pool: &[u8], threads: usize) {
+    if ranked.len() >= 100_000 && threads > 1 {
+        ranked.par_sort_unstable_by(|a, b| cmp_ranked(a, b, key_pool));
+    } else {
+        ranked.sort_unstable_by(|a, b| cmp_ranked(a, b, key_pool));
+    }
+}
+
 /// Ranks hits by match score, then shallower paths, then lowercased path, deduplicating equal paths
 /// that become adjacent after sorting. Path keys live in one byte pool instead of a String per hit.
 fn rank_hits(mut raw: Vec<(i32, PathBuf, bool)>, max: usize) -> (Vec<SearchHit>, bool) {
-    struct SortableHit {
-        score: i32,
-        depth: u32,
-        key_start: usize,
-        key_len: usize,
-        path: PathBuf,
-        is_dir: bool,
-    }
     fn append_key(pool: &mut Vec<u8>, text: &str) -> (u32, usize) {
         let start = pool.len();
         let mut depth = 0u32;
@@ -594,27 +614,21 @@ fn rank_hits(mut raw: Vec<(i32, PathBuf, bool)>, max: usize) -> (Vec<SearchHit>,
         (ranked, key_pool)
     } else {
         let per = count.div_ceil(threads).max(1);
-        let mut raw_parts: Vec<&mut [(i32, PathBuf, bool)]> = raw.chunks_mut(per).collect();
-        let parts: Vec<(Vec<SortableHit>, Vec<u8>)> = std::thread::scope(|s| {
-            let handles: Vec<_> = raw_parts
-                .drain(..)
-                .map(|chunk| {
-                    s.spawn(move || {
-                        let mut pool = Vec::with_capacity(chunk.len().saturating_mul(64));
-                        let mut local = Vec::with_capacity(chunk.len());
-                        for (score, path_slot, is_dir) in chunk.iter_mut() {
-                            let (score, is_dir) = (*score, *is_dir);
-                            let path = std::mem::take(path_slot);
-                            let key_start = pool.len();
-                            let (depth, key_len) = append_key(&mut pool, &path.to_string_lossy());
-                            local.push(SortableHit { score, depth, key_start, key_len, path, is_dir });
-                        }
-                        (local, pool)
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-        });
+        let parts: Vec<(Vec<SortableHit>, Vec<u8>)> = raw
+            .par_chunks_mut(per)
+            .map(|chunk| {
+                let mut pool = Vec::with_capacity(chunk.len().saturating_mul(64));
+                let mut local = Vec::with_capacity(chunk.len());
+                for (score, path_slot, is_dir) in chunk.iter_mut() {
+                    let (score, is_dir) = (*score, *is_dir);
+                    let path = std::mem::take(path_slot);
+                    let key_start = pool.len();
+                    let (depth, key_len) = append_key(&mut pool, &path.to_string_lossy());
+                    local.push(SortableHit { score, depth, key_start, key_len, path, is_dir });
+                }
+                (local, pool)
+            })
+            .collect();
         let total: usize = parts.iter().map(|(_, pool)| pool.len()).sum();
         let mut key_pool = Vec::with_capacity(total);
         let mut ranked = Vec::with_capacity(count);
@@ -628,14 +642,7 @@ fn rank_hits(mut raw: Vec<(i32, PathBuf, bool)>, max: usize) -> (Vec<SearchHit>,
         }
         (ranked, key_pool)
     };
-    ranked.sort_unstable_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| a.depth.cmp(&b.depth))
-            .then_with(|| {
-                key_pool[a.key_start..a.key_start + a.key_len].cmp(&key_pool[b.key_start..b.key_start + b.key_len])
-            })
-    });
+    parallel_sort_ranked(&mut ranked, &key_pool, threads);
     let mut out_hits = Vec::with_capacity(ranked.len().min(max));
     let mut capped = false;
     let mut last_key: Option<(usize, usize)> = None;
@@ -659,31 +666,26 @@ fn rank_hits(mut raw: Vec<(i32, PathBuf, bool)>, max: usize) -> (Vec<SearchHit>,
     // Turning every hit into its name String is per-hit allocation work: split it across workers.
     let per = ranked.len().div_ceil(threads).max(1);
     let pool = &key_pool;
-    let parts: Vec<Vec<(usize, usize, SearchHit)>> = std::thread::scope(|s| {
-        let handles: Vec<_> = ranked
-            .chunks_mut(per)
-            .map(|chunk| {
-                s.spawn(move || {
-                    let mut local = Vec::with_capacity(chunk.len());
-                    let mut prev: Option<(usize, usize)> = None;
-                    for hit in chunk.iter_mut() {
-                        let key = (hit.key_start, hit.key_len);
-                        if let Some((start, len)) = prev
-                            && pool[start..start + len] == pool[key.0..key.0 + key.1]
-                        {
-                            continue;
-                        }
-                        prev = Some(key);
-                        let path = std::mem::take(&mut hit.path);
-                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        local.push((key.0, key.1, SearchHit { path, name, is_dir: hit.is_dir, score: hit.score }));
-                    }
-                    local
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-    });
+    let parts: Vec<Vec<(usize, usize, SearchHit)>> = ranked
+        .par_chunks_mut(per)
+        .map(|chunk| {
+            let mut local = Vec::with_capacity(chunk.len());
+            let mut prev: Option<(usize, usize)> = None;
+            for hit in chunk.iter_mut() {
+                let key = (hit.key_start, hit.key_len);
+                if let Some((start, len)) = prev
+                    && pool[start..start + len] == pool[key.0..key.0 + key.1]
+                {
+                    continue;
+                }
+                prev = Some(key);
+                let path = std::mem::take(&mut hit.path);
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                local.push((key.0, key.1, SearchHit { path, name, is_dir: hit.is_dir, score: hit.score }));
+            }
+            local
+        })
+        .collect();
     'outer: for chunk in parts {
         for (start, len, hit) in chunk {
             if let Some((last_start, last_len)) = last_key
@@ -955,13 +957,14 @@ mod tests {
             let plan = QueryPlan::compile(&parsed);
             let rank = |name: &str| plan.match_name(name);
             let rank_fn: Option<crate::nameindex::NameRank<'_>> = parsed.has_name_filter().then_some(&rank);
+            let hints = crate::nameindex::NameHints::from_query(&parsed);
             let cancel = AtomicBool::new(false);
             let mut best = u128::MAX;
             let mut hits = 0;
             for _ in 0..3 {
                 let started = std::time::Instant::now();
                 let found = ix
-                    .search_filtered(
+                    .search_filtered_with_hints(
                         None,
                         false,
                         parsed.folders_only,
@@ -970,6 +973,7 @@ mod tests {
                         parsed.terms.is_empty(),
                         200,
                         rank_fn,
+                        Some(&hints),
                         &parsed.path_terms,
                         &parsed.excluded_path_terms,
                         &cancel,
@@ -988,6 +992,36 @@ mod tests {
                 ev_us as f64 / 1000.0,
                 ev.map_or(0, |v| v.len())
             );
+        }
+        println!("-- full unlimited (nameindex + rank_hits) --");
+        for q in ["a", "rapor", r#""2024""#, "ext:pdf", "folder: kepek/2024"] {
+            let parsed = parse(q);
+            let plan = QueryPlan::compile(&parsed);
+            let rank = |name: &str| plan.match_name(name);
+            let rank_fn: Option<crate::nameindex::NameRank<'_>> = parsed.has_name_filter().then_some(&rank);
+            let hints = crate::nameindex::NameHints::from_query(&parsed);
+            let cancel = AtomicBool::new(false);
+            let started = std::time::Instant::now();
+            let raw = ix
+                .search_filtered_with_hints(
+                    None,
+                    false,
+                    parsed.folders_only,
+                    parsed.files_only,
+                    parsed.has_type_filter(),
+                    parsed.terms.is_empty(),
+                    usize::MAX,
+                    rank_fn,
+                    Some(&hints),
+                    &parsed.path_terms,
+                    &parsed.excluded_path_terms,
+                    &cancel,
+                )
+                .unwrap_or_default();
+            let scan = started.elapsed();
+            let t = std::time::Instant::now();
+            let (hits, _) = super::rank_hits(raw, usize::MAX);
+            println!("{q:?}: total {:.1} ms ({:.1} scan + {:.1} rank, {} hits)", (scan + t.elapsed()).as_secs_f64() * 1000.0, scan.as_secs_f64() * 1000.0, t.elapsed().as_secs_f64() * 1000.0, hits.len());
         }
     }
 }
