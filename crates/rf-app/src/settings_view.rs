@@ -4930,6 +4930,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Dizinlenmiş klasörlerde dosya içerikleri de aranır ve kind:picture, size:>10MB gibi filtreler çalışır")),
         sw("search-index", p, s.search_index, |s, v| s.search_index = v),
     ));
+    v.push(card(
+        p,
+        L::Search,
+        t!("Dosya aramasında Everything'i kullan"),
+        Some(t!("Ctrl+Shift+E ile açılan dosya aramasında Everything çalışıyorsa adaylar onun dizininden de gelir; sonuçları yine Rust motoru süzer ve sıralar. Klasör boyutları ve Hızlı Atla ayarları bundan etkilenmez.")),
+        sw("search-use-everything", p, s.search_use_everything, |s, v| s.search_use_everything = v),
+    ));
     // while a drive's first build runs, keep the status line moving: the entries counted so far
     // change every second or two, and a share can take minutes (issue 736's progress display)
     if cx.global::<Settings>().name_index && !collecting() && rf_win::indexer::status().iter().any(|(_, st, ..)| *st == rf_win::indexer::State::Building) {
@@ -4966,7 +4973,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             p,
             L::HardDrive,
             t!("Sabit diskleri de dizinle"),
-            Some(t!("Dönen diskler (HDD) varsayılan olarak dizine alınmaz: taranmaları dakikalar sürer ve duyulur. Açılırsa tarama bilgisayar boştayken yapılır.")),
+            Some(t!("Dönen diskler (HDD) varsayılan olarak da dizine alınır; tarama bilgisayar boştayken yapılır. Kapatılırsa yalnızca SSD'ler taranır.")),
             sw("index-hard-drives", p, s.index_hard_drives, |s, v| s.index_hard_drives = v),
         ));
         v.push(index_drives_card(p, s, cx));
@@ -7050,8 +7057,8 @@ fn index_drives_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
         );
     }
     // the cloud sync folders (OneDrive, Proton Drive, …): their directories are reparse points
-    // the walk now enters, so a folder not picked here is left out of its drive's walk like an
-    // excluded folder — the switch holds either way (issue 885)
+    // the walk enters, so local drives are indexed whole; picking one also gives it its own
+    // index when no indexed drive covers it (issue 885)
     if !clouds.is_empty() {
         rows = rows
             .child(div().h(px(1.)).bg(p.divider))
@@ -7068,7 +7075,7 @@ fn index_drives_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
                             .flex_1()
                             .min_w_0()
                             .child(div().text_sm().child(t!("Bulut klasörleri")))
-                            .child(div().text_xs().text_color(p.text_secondary).child(t!("OneDrive ve benzeri bulut klasörleri buradan seçilir: seçilen klasörün kendi dizini tutulur, seçilmeyen disk taranırken atlanır."))),
+                            .child(div().text_xs().text_color(p.text_secondary).child(t!("OneDrive ve benzeri bulut klasörleri buradan seçilir: seçilen klasörün kendi dizini tutulur; yerel diskler artık klasörleri atlamadan taranır."))),
                     ),
             );
         for r in clouds {
@@ -7138,7 +7145,7 @@ fn name_index_status() -> String {
     s
 }
 
-/// The folders left out of the search index: the user's (removable) and the built-in ones.
+/// The folders the user left out of the search index.
 fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
     let mut list = v_flex().py_1();
     for (i, dir) in s.index_excluded.iter().enumerate() {
@@ -7166,7 +7173,6 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
                 ),
         );
     }
-    let defaults = rf_win::nameindex::default_excluded_names().join(", ");
     shell(p)
         .child(
             h_flex()
@@ -7181,11 +7187,7 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
                         .flex_1()
                         .min_w_0()
                         .child(div().text_sm().child(t!("Dizine alınmayan klasörler")))
-                        .child(div().text_xs().text_color(p.text_secondary).child(format!(
-                            "{} {defaults}, Windows. {}",
-                            t!("Her zaman:"),
-                            t!("Bu klasörlerin içinde arama diskte yapılır. Bir klasörü sağ tıklayıp \"Aramada dizine alma\" ile de ekleyebilirsiniz.")
-                        ))),
+                        .child(div().text_xs().text_color(p.text_secondary).child(t!("Dizin dışında bıraktığınız klasörlerde arama diskte yapılır. Bir klasörü sağ tıklayıp \"Aramada dizine alma\" ile de ekleyebilirsiniz."))),
                 )
                 .child(button("idx-excl-add", p, t!("Klasör ekle…"), |_, cx| {
                     // The dialog runs on the shell thread, never inside this click: its modal loop pumped the window's messages

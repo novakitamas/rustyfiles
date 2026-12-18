@@ -290,13 +290,51 @@ fn file_for(dir: &Path, root: &Path) -> PathBuf {
     dir.join(format!("{}.rfidx", tag.trim_matches('_')))
 }
 
-/// Indexes `roots`, saving the indexes in `dir`. Replaces a running set.
+fn root_key(root: &Path) -> String {
+    root.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()
+}
+
+fn root_covers(outer: &str, inner: &str) -> bool {
+    if outer.is_empty() || inner.is_empty() {
+        return false;
+    }
+    inner == outer
+        || (inner.starts_with(outer)
+            && (outer.ends_with(':') || matches!(inner.as_bytes().get(outer.len()), Some(b'\\' | b'/' | b':')))
+        )
+}
+
+/// Drops duplicate roots and roots that are inside another root (in the order given): one walk
+/// of the outer root covers them, so they are not walked and kept in memory twice.
+fn unique_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let keyed: Vec<(PathBuf, String)> = roots
+        .into_iter()
+        .filter(|r| !r.as_os_str().is_empty())
+        .map(|r| {
+            let k = root_key(&r);
+            (r, k)
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (i, (root, key)) in keyed.iter().enumerate() {
+        let covered = keyed.iter().enumerate().any(|(j, (_, other))| {
+            j != i && root_covers(other, key) && (other.len() < key.len() || (other.len() == key.len() && j < i))
+        });
+        if !covered {
+            out.push(root.clone());
+        }
+    }
+    out
+}
+
+/// Indexes `roots`, saving the indexes in `dir`. Replaces a running set. Duplicate roots and
+/// roots already inside another indexed root are indexed once, under the wider root.
 pub fn start(roots: Vec<PathBuf>, dir: PathBuf) {
     stop();
     let _ = std::fs::create_dir_all(&dir);
     let cancel = Arc::new(AtomicBool::new(false));
     let mut slots = Vec::new();
-    for root in roots {
+    for root in unique_roots(roots) {
         let journaled = crate::usn::query(&root).is_some();
         let spinning = crate::drives::seek_penalty(&root) == Some(true);
         let network = crate::drives::is_network_path(&root);
@@ -751,7 +789,8 @@ pub fn status() -> Vec<(PathBuf, State, usize, usize)> {
 }
 
 /// The drives worth indexing: local, fixed, NTFS or ReFS. Cloud drives (Google Drive, a
-/// mounted share) and removable disks stay out: walking them would download files or wake disks.
+/// mounted share) and removable disks stay out of the automatic set: walking them would download files or wake disks.
+/// Hard drives (HDDs) are included when `hard_drives` is true (the default in Settings).
 pub fn local_roots(hard_drives: bool) -> Vec<PathBuf> {
     crate::drives::list_drives()
         .into_iter()
@@ -999,6 +1038,32 @@ mod tests {
         assert!(!indexed_by_itself(&drive(Removable, "NTFS", false)));
         assert!(!indexed_by_itself(&drive(Fixed, "exFAT", false)));
         assert!(!indexed_by_itself(&drive(Network, "NTFS", false)));
+    }
+
+    #[test]
+    fn duplicate_and_nested_roots_are_kept_once() {
+        let roots = vec![
+            PathBuf::from(r"C:\"),
+            PathBuf::from(r"D:\"),
+            PathBuf::from(r"c:\"),
+            PathBuf::from(r"D:\OneDrive"),
+            PathBuf::from(r"C:\Users\me\OneDrive"),
+            PathBuf::from(r"D:\OneDriveBackup"),
+        ];
+        assert_eq!(
+            unique_roots(roots),
+            vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")]
+        );
+        assert_eq!(
+            unique_roots(vec![PathBuf::from(r"D:\OneDrive"), PathBuf::from(r"D:\OneDriveBackup")]),
+            vec![PathBuf::from(r"D:\OneDrive"), PathBuf::from(r"D:\OneDriveBackup")],
+            "a sibling whose name merely starts with another root's name is not covered by it"
+        );
+        assert_eq!(
+            unique_roots(vec![PathBuf::from(r"C:\Users\me\OneDrive"), PathBuf::from(r"D:\")]),
+            vec![PathBuf::from(r"C:\Users\me\OneDrive"), PathBuf::from(r"D:\")],
+            "a root is kept when no wider indexed root covers it"
+        );
     }
 
     /// A start whose saved index can be caught up from the change journal must get through: it caught up, saved the index and went on

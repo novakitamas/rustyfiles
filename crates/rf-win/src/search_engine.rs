@@ -1,33 +1,34 @@
 //! Fast whole-disk file search over the built-in name index, for the F1 Search mode.
 //!
-//! The name index already stores files and folders of indexed roots (see [`crate::nameindex`]); this module applies a
-//! [`rf_core::search_query::ParsedQuery`] over every matching ready root in one scan: all name terms, exact quoted terms,
-//! excluded terms, extension/type filters, folder/file-only flags, path component terms, and a folder scope. When
-//! Everything is running its index supplements the built-in index so drives/folders left out of it (hard drives not
-//! picked for indexing, excluded folders, hidden entries) are found too. It never touches the UI thread and never walks
-//! the disk; callers run it in the background and pass a cancel token.
+//! The name index already stores every file and folder of indexed roots (see [`crate::nameindex`]); this module applies a
+//! compiled [`rf_core::search_query::QueryPlan`] over every matching ready root in one scan: all name terms, exact quoted terms,
+//! excluded terms, extension/type filters, folder/file-only flags, path component terms, and a folder scope. Hidden entries stay in
+//! the index and are filtered here using the caller's shown-hidden setting. When the `search_use_everything` setting is on and
+//! Everything is running, its index also supplies candidate paths; this engine still validates, ranks and deduplicates every
+//! candidate against the full parsed query in Rust. It never touches the UI thread and never walks the disk; callers run it in the
+//! background and pass a cancel token.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rf_core::namefilter::NameFilter;
-use rf_core::search_query::{FolderScope, ParsedQuery, category_for_name};
+use rf_core::search_query::{FolderScope, ParsedQuery, QueryPlan};
 
 use crate::indexer::{self, State};
-use crate::search::Matcher;
 
 #[derive(Debug, Clone)]
 pub struct SearchRequest {
     pub query: ParsedQuery,
     pub include_hidden: bool,
     pub max_results: usize,
+    /// Ask Everything's index for extra candidates when it is running (the Rust plan still filters and ranks all of them).
+    pub use_everything: bool,
 }
 
 impl Default for SearchRequest {
     fn default() -> Self {
-        Self { query: ParsedQuery::default(), include_hidden: false, max_results: 200 }
+        Self { query: ParsedQuery::default(), include_hidden: false, max_results: 200, use_everything: true }
     }
 }
 
@@ -113,45 +114,6 @@ fn select_roots(roots: &[(PathBuf, State, bool, bool)], scope: &FolderScope) -> 
         out.scope_not_indexed = true;
     }
     out
-}
-
-/// `lower_terms` are the query's terms trimmed and lower-cased once by the caller (checked against the folded name).
-fn score_name(name: &str, lower_terms: &[String]) -> i32 {
-    if lower_terms.is_empty() {
-        return 0;
-    }
-    let lower = name.to_lowercase();
-    let mut total = 0i32;
-    for needle in lower_terms {
-        let needle = needle.trim();
-        if needle.is_empty() {
-            continue;
-        }
-        let part = if needle.contains(['*', '?']) {
-            300
-        } else if lower == needle {
-            1000
-        } else if lower.starts_with(needle) {
-            800
-        } else if lower.split(|c: char| !c.is_alphanumeric()).any(|w| w == needle) {
-            650
-        } else if let Some(pos) = lower.find(needle) {
-            500 - (pos.min(100) as i32)
-        } else {
-            100
-        };
-        total = total.saturating_add(part);
-    }
-    total.saturating_sub(name.chars().count().min(80) as i32)
-}
-
-/// Quoted terms are exact whole-name matches (case/diacritic folded, like the other terms).
-fn exact_name_matches(name: &str, exact_terms: &[Vec<char>]) -> bool {
-    if exact_terms.is_empty() {
-        return true;
-    }
-    let folded = crate::search::fold(name);
-    exact_terms.iter().all(|needle| *needle == folded)
 }
 
 fn everything_literal(term: &str) -> String {
@@ -476,42 +438,8 @@ pub fn search(request: &SearchRequest, cancel: &AtomicBool) -> SearchResponse {
         return response;
     }
 
-    let terms: Vec<Matcher> = query.terms.iter().map(|t| Matcher::new(t)).collect();
-    let excluded: Vec<Matcher> = query.excluded_terms.iter().map(|t| Matcher::new(t)).collect();
-    let exact_folded: Vec<Vec<char>> = query.exact_terms.iter().map(|t| crate::search::fold(t)).filter(|v| !v.is_empty()).collect();
-    let ext_filter = if !query.extensions.is_empty() || !query.excluded_extensions.is_empty() {
-        Some(NameFilter { name: String::new(), exts: query.extensions.clone(), not_exts: query.excluded_extensions.clone() })
-    } else {
-        None
-    };
-    let lower_terms: Vec<String> = query.terms.iter().map(|t| t.trim().to_lowercase()).collect();
-    let rank = |name: &str| -> Option<i32> {
-        if !exact_name_matches(name, &exact_folded) {
-            return None;
-        }
-        if terms.iter().any(|m| !m.is_match(name)) {
-            return None;
-        }
-        if excluded.iter().any(|m| m.is_match(name)) {
-            return None;
-        }
-        if let Some(filter) = &ext_filter
-            && !filter.ext_ok(name)
-        {
-            return None;
-        }
-        if !query.file_types.is_empty() {
-            let cat = category_for_name(name);
-            if !query.file_types.iter().any(|t| t.matches(cat)) {
-                return None;
-            }
-        }
-        let mut score = score_name(name, &lower_terms);
-        if !exact_folded.is_empty() {
-            score = score.saturating_add(1000);
-        }
-        Some(score)
-    };
+    let plan = QueryPlan::compile(query);
+    let rank = |name: &str| -> Option<i32> { plan.match_name(name) };
     let name_filter_needed = query.has_name_filter();
     let rank_fn: Option<crate::nameindex::NameRank<'_>> = name_filter_needed.then_some(&rank);
 
@@ -523,9 +451,9 @@ pub fn search(request: &SearchRequest, cancel: &AtomicBool) -> SearchResponse {
     let keep_all_names = query.terms.is_empty();
     let path_scope_requested = matches!(query.scope, FolderScope::Path(_));
     let had_selected = !selection.selected.is_empty();
+    let use_everything = request.use_everything && crate::everything::available();
     let needs_drive_roots = matches!(query.scope, FolderScope::Local | FolderScope::Network)
-        && (crate::everything::available()
-            || (query.terms.is_empty() && query.exact_terms.is_empty() && !query.path_terms.is_empty()));
+        && (use_everything || (query.terms.is_empty() && query.exact_terms.is_empty() && !query.path_terms.is_empty()));
     let scoped_roots: Option<Vec<PathBuf>> = needs_drive_roots.then(|| scope_drive_roots(&query.scope)).flatten();
     let mut raw: Vec<(i32, PathBuf, bool)> = Vec::new();
     let mut any_root_truncated = false;
@@ -582,19 +510,21 @@ pub fn search(request: &SearchRequest, cancel: &AtomicBool) -> SearchResponse {
         response.elapsed = started.elapsed();
         return response;
     }
-    if supplement_with_everything(
-        query,
-        &rank,
-        request.include_hidden,
-        dirs_only,
-        files_only,
-        folders_excluded,
-        scoped_roots.as_deref(),
-        max,
-        cancel,
-        &mut raw,
-        &mut any_root_truncated,
-    ) {
+    if request.use_everything
+        && supplement_with_everything(
+            query,
+            &rank,
+            request.include_hidden,
+            dirs_only,
+            files_only,
+            folders_excluded,
+            scoped_roots.as_deref(),
+            max,
+            cancel,
+            &mut raw,
+            &mut any_root_truncated,
+        )
+    {
         response.cancelled = true;
         response.elapsed = started.elapsed();
         return response;
@@ -634,11 +564,11 @@ pub fn search(request: &SearchRequest, cancel: &AtomicBool) -> SearchResponse {
 #[cfg(test)]
 mod tests {
     use super::{
-        SearchRequest, candidate_paths_for_term, direct_path_fallback, everything_expression, exact_name_matches, path_in_scope,
-        path_is_hidden, root_contains, score_name, search, select_roots,
+        SearchRequest, candidate_paths_for_term, direct_path_fallback, everything_expression, path_in_scope, path_is_hidden,
+        root_contains, search, select_roots,
     };
     use crate::indexer::State;
-    use rf_core::search_query::{FolderScope, parse};
+    use rf_core::search_query::{FolderScope, QueryPlan, parse};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
 
@@ -652,22 +582,22 @@ mod tests {
 
     #[test]
     fn exact_and_prefix_matches_rank_above_substrings() {
-        let terms = vec!["report".to_string()];
-        assert!(score_name("report", &terms) > score_name("report-2026", &terms));
-        assert!(score_name("report-2026", &terms) > score_name("my-report", &terms));
-        assert!(score_name("my-report", &terms) > score_name("other", &terms));
-        assert_eq!(score_name("anything", &[]), 0);
+        let plan = QueryPlan::compile(&parse("report"));
+        let score = |name: &str| plan.match_name(name).unwrap_or(-1);
+        assert!(score("report") > score("report-2026"));
+        assert!(score("report-2026") > score("my-report"));
+        assert!(score("my-report") > score("other"));
+        assert_eq!(QueryPlan::compile(&parse("is:folder")).match_name("anything"), Some(0));
     }
 
     #[test]
     fn exact_quoted_terms_match_whole_names_only() {
-        let exact = vec![crate::search::fold("2024")];
-        assert!(exact_name_matches("2024", &exact));
-        assert!(!exact_name_matches("2024_04", &exact));
-        assert!(!exact_name_matches("2024.txt", &exact));
-        assert!(exact_name_matches("anything", &[]));
-        let phrase = vec![crate::search::fold("yıllık rapor.pdf")];
-        assert!(exact_name_matches("YILLIK RAPOR.PDF", &phrase));
+        let plan = QueryPlan::compile(&parse(r#""2024""#));
+        assert!(plan.match_name("2024").is_some());
+        assert!(plan.match_name("2024_04").is_none());
+        assert!(plan.match_name("2024.txt").is_none());
+        let phrase = QueryPlan::compile(&parse(r#""yıllık rapor.pdf""#));
+        assert!(phrase.match_name("YILLIK RAPOR.PDF").is_some());
     }
 
     #[test]
@@ -790,5 +720,96 @@ mod tests {
         let request = SearchRequest { query: parse("report"), ..Default::default() };
         let stopped = search(&request, &cancel);
         assert!(stopped.hits.is_empty() && stopped.cancelled);
+    }
+
+    #[test]
+    fn exact_quoted_and_path_searches_run_on_the_rust_index_with_everything_off() {
+        let base = std::env::temp_dir().join(format!("rf-search-engine-{}", std::process::id()));
+        let root = base.join("root");
+        let index_dir = base.join("index");
+        let _ = std::fs::remove_dir_all(&base);
+        let leaf = format!("rfkepek-{}", std::process::id());
+        let target = root.join(&leaf).join("2024");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(root.join("2024"), b"x").unwrap();
+        std::fs::write(root.join("2024_04"), b"x").unwrap();
+        std::fs::write(root.join("2024.txt"), b"x").unwrap();
+        std::fs::write(target.join("rapor.txt"), b"x").unwrap();
+        crate::indexer::start(vec![root.clone()], index_dir);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while crate::indexer::search_roots().iter().any(|(_, state, ..)| *state != State::Ready) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let cancel = AtomicBool::new(false);
+        let exact = SearchRequest { query: parse(r#""2024""#), use_everything: false, ..Default::default() };
+        let found = search(&exact, &cancel);
+        let mut names: Vec<(String, bool)> = found.hits.iter().map(|h| (h.name.clone(), h.is_dir)).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![("2024".to_string(), false), ("2024".to_string(), true)],
+            "only exact whole-name entries, file and folder: {:?}",
+            found.hits
+        );
+        assert_eq!(found.ready_roots, 1);
+        let path = SearchRequest { query: parse(&format!("{leaf}/2024")), use_everything: false, ..Default::default() };
+        let found = search(&path, &cancel);
+        let mut names: Vec<String> = found.hits.iter().map(|h| h.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, vec!["2024", "rapor.txt"]);
+        let only_folders = SearchRequest { query: parse(&format!("folder: {leaf}/2024")), use_everything: false, ..Default::default() };
+        let found = search(&only_folders, &cancel);
+        let names: Vec<String> = found.hits.iter().map(|h| h.name.clone()).collect();
+        assert_eq!(names, vec!["2024"], "folder: with a path keeps only the matching folder: {:?}", found.hits);
+        crate::indexer::stop();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Measuring only: `RF_INDEX=c.rfidx cargo test -p rf-win --profile fast --lib benchmark_indexed_search -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn benchmark_indexed_search_against_everything() {
+        let path = std::env::var("RF_INDEX").expect("RF_INDEX");
+        let ix = crate::nameindex::Index::load(Path::new(&path)).expect("load index");
+        println!("index: {} entries ({} live), {} names", ix.len(), ix.live(), ix.distinct_names());
+        for q in ["rapor", "a", "zzzzqx", r#""2024""#, "ext:pdf", "folder: kepek/2024", "is:folder report"] {
+            let parsed = parse(q);
+            let plan = QueryPlan::compile(&parsed);
+            let rank = |name: &str| plan.match_name(name);
+            let rank_fn: Option<crate::nameindex::NameRank<'_>> = parsed.has_name_filter().then_some(&rank);
+            let cancel = AtomicBool::new(false);
+            let mut best = u128::MAX;
+            let mut hits = 0;
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                let found = ix
+                    .search_filtered(
+                        None,
+                        false,
+                        parsed.folders_only,
+                        parsed.files_only,
+                        parsed.has_type_filter(),
+                        parsed.terms.is_empty(),
+                        200,
+                        rank_fn,
+                        &parsed.path_terms,
+                        &parsed.excluded_path_terms,
+                        &cancel,
+                    )
+                    .unwrap_or_default();
+                best = best.min(started.elapsed().as_micros());
+                hits = found.len();
+            }
+            let expression = everything_expression(&parsed);
+            let started = std::time::Instant::now();
+            let ev = expression.as_deref().map(|e| crate::everything::search_expression(e, parsed.folders_only, 200));
+            let ev_us = started.elapsed().as_micros();
+            println!(
+                "{q:?}: rust {:.2} ms ({hits} hits) | everything {:.2} ms ({} rows)",
+                best as f64 / 1000.0,
+                ev_us as f64 / 1000.0,
+                ev.map_or(0, |v| v.len())
+            );
+        }
     }
 }

@@ -528,8 +528,10 @@ impl CommandPalette {
             cx.notify();
             return;
         }
-        let include_hidden = cx.global::<crate::settings::Settings>().show_hidden;
-        let request = rf_win::search_engine::SearchRequest { query: parsed, include_hidden, max_results: 200 };
+        let settings = cx.global::<crate::settings::Settings>();
+        let include_hidden = settings.show_hidden;
+        let use_everything = settings.search_use_everything;
+        let request = rf_win::search_engine::SearchRequest { query: parsed, include_hidden, max_results: 200, use_everything };
         let cancel = Arc::new(AtomicBool::new(false));
         self.search.cancel = Some(cancel.clone());
         self.search.pending = true;

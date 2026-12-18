@@ -1754,20 +1754,24 @@ pub struct Settings {
     pub open_after_extract: bool,
     /// Search through the Windows Search index (contents, AQS) where the folder is indexed.
     pub search_index: bool,
+    /// In the Ctrl+Shift+E file search, also ask Everything's index for candidates when Everything is running. The Rust
+    /// query engine still filters and ranks every result; folder sizes and Quick Jump have their own Everything settings.
+    pub search_use_everything: bool,
     /// Our own name index of the local drives: searching in subfolders takes milliseconds.
     pub name_index: bool,
     /// Folders left out of the name index (searching inside them walks the disk).
     pub index_excluded: Vec<String>,
-    /// Hard drives (disks with a seek penalty) in the name index too: off by default, walking one is minutes of audible seeking.
+    /// Hard drives (disks with a seek penalty) in the name index too (on by default; a walk of one runs while the PC is idle).
     pub index_hard_drives: bool,
+    /// One-time migration marker for [`Self::index_hard_drives`] (the old default was off).
+    pub index_hard_drives_offered: bool,
     /// The drive letters the name index covers, when the user chose them one by one ("C", "Z:").
     /// Empty: the automatic set — every local fixed NTFS/ReFS drive (plus hard drives per
     /// [`Self::index_hard_drives`]); network drives are indexed only when picked here (issue 736:
     /// a share is walked, and not everyone wants that traffic).
     pub index_drives: Vec<String>,
-    /// The cloud sync folders (OneDrive, Proton Drive, …) the name index covers, as paths.
-    /// Empty: none — a cloud folder is walked only when picked here (issue 885), and an
-    /// unpicked one is left out of its drive's walk like a folder the user excluded.
+    /// The cloud sync folders (OneDrive, Proton Drive, …) the name index covers as extra roots, as paths.
+    /// Local drives are indexed whole, so a cloud folder already inside one is covered by that drive.
     pub index_clouds: Vec<String>,
 
     // ---- Developer tools
@@ -2472,9 +2476,11 @@ impl Default for Settings {
             archives_open_in: ArchiveOpen::Here,
             open_after_extract: false,
             search_index: true,
+            search_use_everything: true,
             name_index: true,
             index_excluded: Vec::new(),
-            index_hard_drives: false,
+            index_hard_drives: true,
+            index_hard_drives_offered: false,
             index_drives: Vec::new(),
             index_clouds: Vec::new(),
             ide_button: IdePref::GitRepos,
@@ -3082,6 +3088,12 @@ impl Settings {
             self.seasonal_decor = false;
             self.seasonal_reset_done = true;
         }
+        // Hard drives are indexed by default now (the old default left them out; walking one runs while the PC is idle). An old
+        // file that still carries the old off default is turned on once; turned off again later, it stays off.
+        if !self.index_hard_drives_offered {
+            self.index_hard_drives = true;
+            self.index_hard_drives_offered = true;
+        }
     }
 
     /// Field by field: a value this version doesn't understand (a newer build's theme, a
@@ -3616,6 +3628,28 @@ mod tests {
         let mut s = super::Settings::parse_lenient("seasonal_decor = true\nseasonal_reset_done = true\n").unwrap();
         s.migrate();
         assert!(s.seasonal_decor);
+    }
+
+    #[test]
+    fn hard_drives_are_indexed_by_default_and_old_files_are_turned_on_once() {
+        assert!(super::Settings::default().index_hard_drives);
+        // an old file with the old off default is turned on once
+        let s = super::Settings::parse_migrated("index_hard_drives = false\n").unwrap();
+        assert!(s.index_hard_drives && s.index_hard_drives_offered);
+        // turned off again afterwards, it stays off
+        let mut s = super::Settings::parse_lenient("index_hard_drives = false\nindex_hard_drives_offered = true\n").unwrap();
+        s.migrate();
+        assert!(!s.index_hard_drives);
+        // a fresh file with no key gets the new default
+        assert!(super::Settings::parse_migrated("theme = \"dark\"\n").unwrap().index_hard_drives);
+    }
+
+    #[test]
+    fn search_everything_switch_defaults_on_and_keeps_an_explicit_off() {
+        assert!(super::Settings::default().search_use_everything);
+        assert!(super::Settings::parse_lenient("theme = \"dark\"\n").unwrap().search_use_everything);
+        assert!(!super::Settings::parse_lenient("search_use_everything = false\n").unwrap().search_use_everything);
+        assert!(super::Settings::parse_lenient("search_use_everything = \"yes\"\n").unwrap().search_use_everything, "a wrong value falls back to on");
     }
 
     #[test]
@@ -4202,21 +4236,11 @@ fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool, drives: &[S
         if clouds_changed {
             *c = Some(clouds.to_vec());
         }
-        // the cloud folders not picked for the index are left out of their drive's walk like
-        // folders the user excluded (the walk does enter cloud folders, issue 885); the skip
-        // list is rebuilt only when one of its two sources changed
-        if excluded_changed || clouds_changed {
-            let picked: Vec<String> = clouds.iter().map(|s| s.trim_end_matches('\\').to_lowercase()).collect();
-            let mut skip: Vec<std::path::PathBuf> = excluded.iter().map(std::path::PathBuf::from).collect();
-            for r in rf_win::syncroots::list() {
-                let p = r.path.to_string_lossy().trim_end_matches('\\').to_lowercase();
-                if !picked.iter().any(|k| *k == p) {
-                    skip.push(r.path.clone());
-                }
-            }
-            rf_win::nameindex::set_excluded(&skip);
-        }
+        // Only the user's own exclusion list is skipped. Built-in folders and unpicked cloud folders are indexed
+        // like everything else on an indexed drive (the cloud list only adds extra roots).
         if excluded_changed {
+            let skip: Vec<std::path::PathBuf> = excluded.iter().map(std::path::PathBuf::from).collect();
+            rf_win::nameindex::set_excluded(&skip);
             *e = Some(excluded.to_vec());
         }
         // (hard drives in or out: another set of roots, started anew like a changed list)
@@ -4259,8 +4283,8 @@ fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool, drives: &[S
         let roots = match std::env::var("RUSTYFILES_INDEX_ROOTS") {
             Ok(v) => v.split(';').filter(|s| !s.is_empty()).map(std::path::PathBuf::from).collect(),
             // the drives picked one by one (empty: the automatic set — every local fixed
-            // NTFS/ReFS drive, plus hard drives per the setting; network drives only when
-            // picked) and the cloud folders picked on top (issue 885)
+            // NTFS/ReFS drive, hard drives included by default; network and removable drives
+            // only when picked) and the cloud folders picked on top (issue 885)
             Err(_) => {
                 let mut roots = if drives.is_empty() { rf_win::indexer::local_roots(HARD_DRIVES.load(Ordering::Relaxed)) } else { rf_win::indexer::roots_for_letters(&drives) };
                 roots.extend(clouds.iter().map(std::path::PathBuf::from));

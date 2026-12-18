@@ -58,20 +58,7 @@ pub struct SearchStats {
 /// The other Turkish letters count as their plain ones too (ş = s, ğ = g, ü = u, ö = o, ç = c,
 /// and the circumflexed â î û): "sarki" finds "Şarkı", as people type on a keyboard without them.
 pub(crate) fn fold(s: &str) -> Vec<char> {
-    s.to_lowercase()
-        .chars()
-        .filter(|&c| c != '\u{307}')
-        .map(|c| match c {
-            'ı' | 'î' => 'i',
-            'ş' => 's',
-            'ğ' => 'g',
-            'ü' | 'û' => 'u',
-            'ö' => 'o',
-            'ç' => 'c',
-            'â' => 'a',
-            c => c,
-        })
-        .collect()
+    rf_core::search_query::fold_search(s)
 }
 
 pub(crate) enum Matcher {
@@ -113,28 +100,7 @@ impl Matcher {
 
 /// `*` = any run (including empty), `?` = exactly one char. Iterative with backtracking.
 pub(crate) fn glob_match(p: &[char], n: &[char]) -> bool {
-    let (mut pi, mut ni) = (0, 0);
-    let (mut star, mut mark) = (usize::MAX, 0);
-    while ni < n.len() {
-        if pi < p.len() && p[pi] == '*' {
-            star = pi;
-            mark = ni;
-            pi += 1;
-        } else if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if star != usize::MAX {
-            pi = star + 1;
-            mark += 1;
-            ni = mark;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    rf_core::search_query::glob_match(p, n)
 }
 
 /// Enumerates `dir`, calling `f` per raw find record (including "." and ".."). Err = Win32 error code.

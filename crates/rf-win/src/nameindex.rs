@@ -511,12 +511,6 @@ struct Build<'a> {
     progress: &'a AtomicUsize,
 }
 
-/// Folders left out of the index: app data, caches, version-control internals and Windows
-/// itself. They hold most of a drive's entries (a developer's user folder: 7 million, most of
-/// them under AppData, node_modules and build caches) and are rarely searched; a search started
-/// inside one walks the disk as before.
-const SKIP_NAMES: &[&str] = &["appdata", "node_modules", ".git", "$recycle.bin", "system volume information", "__pycache__", ".cargo", ".rustup", ".gradle", ".nuget"];
-
 /// Folders the user left out (Settings → Search, or a folder's context menu), lowercase.
 static USER_SKIP: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
 
@@ -526,32 +520,15 @@ pub fn set_excluded(dirs: &[PathBuf]) {
     *USER_SKIP.write().unwrap() = v;
 }
 
-/// The built-in exclusions, for showing them.
-pub fn default_excluded_names() -> &'static [&'static str] {
-    SKIP_NAMES
-}
-
+/// Whether the user explicitly left `dir` out of the index. Built-in folders (AppData, node_modules, caches,
+/// Windows, hidden entries, …) are indexed like everything else.
 pub fn skipped(dir: &Path) -> bool {
-    // a cache folder says so (Cargo's target/, many tools' caches): https://bford.info/cachedir/
-    skipped_by_rule(dir) || dir.join("CACHEDIR.TAG").exists()
-}
-
-/// [`skipped`] without looking into the folder (the MFT build knows the folder's contents already).
-fn skipped_by_rule(dir: &Path) -> bool {
-    let Some(name) = dir.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return false };
-    if SKIP_NAMES.contains(&name.as_str()) {
-        return true;
+    let user = USER_SKIP.read().unwrap();
+    if user.is_empty() {
+        return false;
     }
-    {
-        let user = USER_SKIP.read().unwrap();
-        if !user.is_empty() {
-            let full = dir.to_string_lossy().trim_end_matches('\\').to_lowercase();
-            if user.iter().any(|u| *u == full) {
-                return true;
-            }
-        }
-    }
-    name == "windows" && std::env::var_os("WINDIR").is_some_and(|w| Path::new(&w).eq(dir) || w.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()))
+    let full = dir.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    user.iter().any(|u| *u == full)
 }
 
 fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
@@ -639,11 +616,15 @@ impl PathNeedle {
         if let Some(needle) = &self.ascii
             && name.is_ascii()
         {
-            return name.len() >= needle.len() && name.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+            return rf_core::search_query::find_ascii_ci(name.as_bytes(), needle).is_some();
         }
         let folded = crate::search::fold(name);
+        self.matches_folded(&folded)
+    }
+
+    fn matches_folded(&self, folded: &[char]) -> bool {
         if self.glob {
-            crate::search::glob_match(&self.folded, &folded)
+            crate::search::glob_match(&self.folded, folded)
         } else {
             folded.len() >= self.folded.len() && folded.windows(self.folded.len()).any(|w| w == self.folded.as_slice())
         }
@@ -673,6 +654,100 @@ fn advance_path_mask(parent: u64, name: &str, needles: &[PathNeedle]) -> u64 {
         }
     }
     next
+}
+
+/// One path term's compiled automaton over an index: masks are kept for folder entries (the only ones that have
+/// children); a file's mask is its parent's mask followed by the file's own name, computed only for candidates.
+/// Only the first component's name matches are precomputed; later components are checked only where the preceding
+/// component actually matched, so a two-word path term scans the names once, not once per word.
+struct PathMask {
+    masks: Vec<u64>,
+    first_bits: Vec<u64>,
+    needles: Vec<PathNeedle>,
+    full: u64,
+    /// No indexed name or root component matches the first needle, so no path can start the sequence.
+    impossible: bool,
+}
+
+impl PathMask {
+    fn new(index: &Index, needles: Vec<PathNeedle>) -> Self {
+        let k = needles.len();
+        let full = 1u64 << k;
+        let mut root_mask = 0u64;
+        for part in index.root.to_string_lossy().split(['/', '\\']) {
+            let part = part.trim();
+            if part.is_empty() || part == "." || part == "?" {
+                continue;
+            }
+            root_mask = advance_path_mask(root_mask, part, &needles);
+        }
+        // Find out from the first component alone whether the sequence can start anywhere at all.
+        let first_bits = index.path_name_bits(&needles[..1]).pop().unwrap_or_default();
+        let possible = root_mask != 0 || first_bits.iter().any(|&w| w != 0);
+        if !possible {
+            return Self { masks: Vec::new(), first_bits: Vec::new(), needles, full, impossible: true };
+        }
+        let n = index.parent.len();
+        let mut masks = vec![0u64; n];
+        masks[0] = root_mask;
+        for i in 1..n {
+            if (index.flags[i] & (REMOVED | DIR)) != DIR {
+                continue;
+            }
+            let p = index.parent[i] as usize;
+            let parent_mask = if p < i { masks[p] } else { 0 };
+            let mut next = parent_mask & full;
+            if next != full {
+                for idx in 0..k {
+                    if idx == 0 || parent_mask & (1u64 << idx) != 0 {
+                        let hit = if idx == 0 {
+                            let id = index.name_id[i];
+                            first_bits.get((id / 64) as usize).is_some_and(|w| w & (1u64 << (id % 64)) != 0)
+                        } else {
+                            needles[idx].matches(index.name(i as u32))
+                        };
+                        if hit {
+                            next |= 1u64 << (idx + 1);
+                            if next == full {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            masks[i] = next;
+        }
+        Self { masks, first_bits, needles, full, impossible: false }
+    }
+
+    #[inline]
+    fn mask_at(&self, index: &Index, i: u32, is_dir: bool) -> u64 {
+        if self.impossible {
+            return 0;
+        }
+        if is_dir {
+            return self.masks[i as usize];
+        }
+        let p = index.parent[i as usize];
+        let parent_mask = if p == NONE { 0 } else { self.masks[p as usize] };
+        let mut next = parent_mask & self.full;
+        if next != self.full {
+            let name_id = index.name_id[i as usize];
+            let first_hit = self.first_bits.get((name_id / 64) as usize).is_some_and(|w| w & (1u64 << (name_id % 64)) != 0);
+            for (idx, needle) in self.needles.iter().enumerate() {
+                if idx == 0 || parent_mask & (1u64 << idx) != 0 {
+                    let hit = if idx == 0 { first_hit } else { needle.matches(index.name(i)) };
+                    if hit {
+                        next |= 1u64 << (idx + 1);
+                        if next == self.full {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        next
+    }
 }
 
 /// Whether a concrete `path` already found (by the name index or an auxiliary source such as Everything) satisfies the
@@ -816,7 +891,7 @@ impl Index {
     }
 
     /// The index of a whole NTFS volume from its MFT ([`crate::mft::read_volume`]): the same entries a walk of `root` (the volume's
-    /// root folder, `C:\`) finds, the same folders left out, in a fraction of the time. `journal` is the change journal's position
+    /// root folder, `C:\`) finds, in a fraction of the time. `journal` is the change journal's position
     /// taken before the table was read (what changed while reading is read again).
     ///
     /// Left out besides what a walk leaves out: the file system's own files (`$MFT`, `$Extend` and what is in it; records below 16), which
@@ -859,9 +934,8 @@ impl Index {
                 if e.dir() && f & REPARSE == 0 && !std::mem::replace(&mut seen_dirs[l.record as usize], true) {
                     ix.frn.insert(t.file_id(l.record), child);
                     let path = ix.path(child);
-                    let cache = kids(l.record).iter().any(|&j| t.name(&t.links[j as usize]).eq_ignore_ascii_case("CACHEDIR.TAG"));
                     // the folder itself is listed (it can be found by name), its contents aren't
-                    if !cache && !skipped_by_rule(&path) {
+                    if !skipped(&path) {
                         queue.push_back((l.record, child));
                     }
                 }
@@ -915,12 +989,13 @@ impl Index {
     }
 
     /// Whether `i` and every folder above it are present (and visible, unless `hidden`); and
-    /// whether `under` (if given) is one of them.
-    fn valid(&self, mut i: u32, hidden: bool, under: Option<u32>) -> bool {
+    /// whether `under` (if given) is one of them. Returns the entry's depth (folders above it).
+    fn valid_depth(&self, mut i: u32, hidden: bool, under: Option<u32>) -> Option<u32> {
         let mut inside = under.is_none_or(|u| u == 0);
         // hidden folders count below the search's folder only: searching inside a hidden folder
         // (one the user opened) finds what is in it
         let mut above_under = false;
+        let mut depth = 0u32;
         while i != 0 && i != NONE {
             let f = self.flags[i as usize];
             if Some(i) == under {
@@ -928,11 +1003,16 @@ impl Index {
                 above_under = true;
             }
             if f & REMOVED != 0 || (!hidden && !above_under && f & HIDDEN != 0) {
-                return false;
+                return None;
             }
+            depth += 1;
             i = self.parent[i as usize];
         }
-        inside && i == 0
+        (inside && i == 0).then_some(depth)
+    }
+
+    fn valid(&self, i: u32, hidden: bool, under: Option<u32>) -> bool {
+        self.valid_depth(i, hidden, under).is_some()
     }
 
     /// The full path of node `i`.
@@ -1161,30 +1241,61 @@ impl Index {
 
     // -------------------------------------------------------------- filtered search
 
-    /// Whether `node`'s root-to-node path contains `needles` as consecutive component matches (with each component
-    /// matched case/Turkish-folded, by substring or glob). Once matched, every descendant inherits the match, so a path
-    /// term scopes to that folder and its whole subtree. Parents always come before their children in index order.
-    fn path_masks(&self, needles: &[PathNeedle]) -> Vec<u64> {
-        let n = self.parent.len();
-        let mut masks = vec![0u64; n];
-        let mut root_mask = 0u64;
-        for part in self.root.to_string_lossy().split(['/', '\\']) {
-            let part = part.trim();
-            if part.is_empty() || part == "." || part == "?" {
-                continue;
-            }
-            root_mask = advance_path_mask(root_mask, part, needles);
+    /// For each needle, a bit per distinct name: whether that name component matches the needle. Computed once in
+    /// parallel; [`PathMask`] precomputes this for the first component and checks later components only where the
+    /// preceding component matched.
+    fn path_name_bits(&self, needles: &[PathNeedle]) -> Vec<Vec<u64>> {
+        let names = self.names.len();
+        let words = names.div_ceil(64);
+        let mut bits = vec![vec![0u64; words]; needles.len()];
+        if needles.is_empty() || words == 0 {
+            return bits;
         }
-        masks[0] = root_mask;
-        for i in 1..n {
-            if self.flags[i] & REMOVED != 0 {
-                continue;
+        let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 16).min(words);
+        let per = words.div_ceil(threads).max(1);
+        let ranges: Vec<(usize, usize)> = (0..words).step_by(per).map(|lo| (lo, (lo + per).min(words))).collect();
+        let mut per_thread: Vec<Vec<&mut [u64]>> = ranges.iter().map(|_| Vec::with_capacity(needles.len())).collect();
+        for needle_bits in bits.iter_mut() {
+            for (t, chunk) in needle_bits.chunks_mut(per).enumerate() {
+                if t < per_thread.len() {
+                    per_thread[t].push(chunk);
+                }
             }
-            let p = self.parent[i] as usize;
-            let parent_mask = if p < i { masks[p] } else { 0 };
-            masks[i] = advance_path_mask(parent_mask, self.name(i as u32), needles);
         }
-        masks
+        let any_fold = needles.iter().any(|n| n.ascii.is_none());
+        let table = &self.names;
+        std::thread::scope(|s| {
+            for ((lo, hi), slots) in ranges.into_iter().zip(per_thread) {
+                s.spawn(move || {
+                    let mut slots = slots;
+                    let mut folded = Vec::new();
+                    for w in 0..hi - lo {
+                        for b in 0..64 {
+                            let k = (lo + w) * 64 + b;
+                            if k >= names {
+                                break;
+                            }
+                            let raw = table.get(k as u32);
+                            let ascii = raw.is_ascii();
+                            if any_fold || !ascii {
+                                rf_core::search_query::fold_search_into(std::str::from_utf8(raw).unwrap_or(""), &mut folded);
+                            }
+                            for (idx, needle) in needles.iter().enumerate() {
+                                let hit = if ascii && let Some(a) = &needle.ascii {
+                                    rf_core::search_query::find_ascii_ci(raw, a).is_some()
+                                } else {
+                                    needle.matches_folded(&folded)
+                                };
+                                if hit {
+                                    slots[idx][w] |= 1u64 << b;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        bits
     }
 
     /// Search with an engine-provided name predicate and node filters (multiple terms, types/extensions, folder/file
@@ -1222,30 +1333,30 @@ impl Index {
         if max == 0 || cancel.load(Ordering::Relaxed) {
             return Some(Vec::new());
         }
-        let required_path_masks: Vec<(Vec<u64>, u64)> = required_paths
+        let mut required_path_masks: Vec<PathMask> = Vec::new();
+        for term in required_paths {
+            let needles = path_needles(term);
+            if needles.is_empty() {
+                continue;
+            }
+            let masks = PathMask::new(self, needles);
+            if masks.impossible {
+                return Some(Vec::new());
+            }
+            required_path_masks.push(masks);
+        }
+        let excluded_path_masks: Vec<PathMask> = excluded_paths
             .iter()
             .filter_map(|term| {
                 let needles = path_needles(term);
-                (!needles.is_empty()).then(|| {
-                    let full = 1u64 << needles.len();
-                    (self.path_masks(&needles), full)
-                })
+                (!needles.is_empty()).then(|| PathMask::new(self, needles))
             })
-            .collect();
-        let excluded_path_masks: Vec<(Vec<u64>, u64)> = excluded_paths
-            .iter()
-            .filter_map(|term| {
-                let needles = path_needles(term);
-                (!needles.is_empty()).then(|| {
-                    let full = 1u64 << needles.len();
-                    (self.path_masks(&needles), full)
-                })
-            })
+            .filter(|masks| !masks.impossible)
             .collect();
         let names = self.names.len();
         let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 16);
         let mut kept = vec![0u64; names.div_ceil(64)];
-        let mut score_of: Option<HashMap<u32, i32>> = None;
+        let mut score_of: Option<Vec<i32>> = None;
         if let Some(rank) = rank {
             // Score each distinct name once (the caller's predicate does all name-side filters and terms).
             let per = names.div_ceil(threads).max(1);
@@ -1287,12 +1398,12 @@ impl Index {
                 const KEEP_NAMES: usize = 600;
                 scored.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
                 scored.truncate(KEEP_NAMES);
-                let mut map: HashMap<u32, i32> = HashMap::with_capacity(scored.len());
+                let mut scores = vec![i32::MIN; names];
                 for (sc, k) in &scored {
-                    map.insert(*k, *sc);
+                    scores[*k as usize] = *sc;
                     kept[*k as usize / 64] |= 1 << (*k % 64);
                 }
-                score_of = Some(map);
+                score_of = Some(scores);
             }
         } else {
             kept.fill(u64::MAX);
@@ -1330,19 +1441,22 @@ impl Index {
                             continue;
                         }
                         let sc = match &score_of {
-                            Some(map) => match map.get(&id) {
-                                Some(&sc) => sc,
-                                None => continue,
-                            },
+                            Some(scores) => {
+                                let sc = scores[id as usize];
+                                if sc == i32::MIN {
+                                    continue;
+                                }
+                                sc
+                            }
                             None => 0,
                         };
-                        if required_path_masks.iter().any(|(masks, full)| masks[i] & full == 0)
-                            || excluded_path_masks.iter().any(|(masks, full)| masks[i] & full != 0)
+                        if required_path_masks.iter().any(|m| m.mask_at(self, i as u32, is_dir) & m.full == 0)
+                            || excluded_path_masks.iter().any(|m| m.mask_at(self, i as u32, is_dir) & m.full != 0)
                         {
                             continue;
                         }
-                        if self.valid(i as u32, include_hidden, under) {
-                            let key = (std::cmp::Reverse(sc), self.depth(i as u32), i as u32);
+                        if let Some(depth) = self.valid_depth(i as u32, include_hidden, under) {
+                            let key = (std::cmp::Reverse(sc), depth, i as u32);
                             if best.len() < max {
                                 best.push(key);
                             } else if best.peek().is_some_and(|worst| key < *worst) {
@@ -1374,7 +1488,7 @@ impl Index {
 
     /// Re-reads `dirs` (folders that changed): entries gone from a folder are marked removed,
     /// new ones appended (new folders walked), the rest keep their place. Folders not in the
-    /// index, or inside a folder the index leaves out, are skipped. (The indexer does the same
+    /// index, or inside a folder the user left out, are skipped. (The indexer does the same
     /// in three steps so that searches go on meanwhile: [`refresh_locked`].)
     pub fn refresh_dirs(&mut self, dirs: &[PathBuf], cancel: &AtomicBool) {
         let plan = self.plan_refresh(dirs);
@@ -1382,8 +1496,11 @@ impl Index {
         self.apply_refresh(r);
     }
 
-    /// Whether `dir` is a folder the index leaves out, or inside one (below the root).
+    /// Whether `dir` is a folder the user left out, or inside one (below the root).
     fn inside_skipped(&self, dir: &Path) -> bool {
+        if USER_SKIP.read().unwrap().is_empty() {
+            return false;
+        }
         dir.ancestors().take_while(|a| a.starts_with(&self.root) && *a != self.root.as_path()).any(skipped)
     }
 
@@ -1392,8 +1509,8 @@ impl Index {
     pub fn plan_refresh(&self, dirs: &[PathBuf]) -> RefreshPlan {
         let mut nodes: Vec<(u32, PathBuf)> = Vec::new();
         for d in dirs {
-            // a change directly in a left-out folder (node_modules, .git…) must not bring its
-            // contents into the index
+            // a change directly in a folder the user left out must not bring its contents into
+            // the index
             if self.inside_skipped(d) {
                 continue;
             }
@@ -1593,10 +1710,10 @@ impl Index {
 
     // -------------------------------------------------------------- saving
 
-    /// Version 2: entries (parent, name id, flags), then the name table. Version 1 files
-    /// (a name per entry) are read and converted.
-    const MAGIC: &'static [u8; 8] = b"RFNIX\0\0\x02";
-    const MAGIC_V1: &'static [u8; 8] = b"RFNIX\0\0\x01";
+    /// Version 3: entries (parent, name id, flags), then the name table. Version 1 (a name per entry) and
+    /// version 2 files were built with the old skipped-folder policy and are rejected, so the index is rebuilt
+    /// with full coverage.
+    const MAGIC: &'static [u8; 8] = b"RFNIX\0\0\x03";
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let tmp = path.with_extension("tmp");
@@ -1714,8 +1831,7 @@ impl Index {
         let mut f = std::io::BufReader::with_capacity(1 << 20, file);
         let mut magic = [0u8; 8];
         f.read_exact(&mut magic)?;
-        let v1 = &magic == Self::MAGIC_V1;
-        if !v1 && &magic != Self::MAGIC {
+        if &magic != Self::MAGIC {
             return Err(bad());
         }
         let rl = read_u32(&mut f)? as usize;
@@ -1726,13 +1842,6 @@ impl Index {
         f.read_exact(&mut root)?;
         let root = PathBuf::from(String::from_utf8_lossy(&root).into_owned());
         let n = read_u64(&mut f)? as usize;
-        if v1 {
-            let nl = read_u64(&mut f)? as usize;
-            if n.checked_mul(11).and_then(|x| x.checked_add(nl)).is_none_or(|x| x > size) {
-                return Err(bad());
-            }
-            return Self::load_v1(&mut f, root, n, nl).map_err(|_| bad());
-        }
         let k = read_u64(&mut f)? as usize;
         let pl = read_u64(&mut f)? as usize;
         // sizes from the header must fit the file before anything that big is allocated
@@ -1778,37 +1887,6 @@ impl Index {
         if let Some(p) = ix.read_position(path) {
             ix.journal = Some(p);
         }
-        Ok(ix)
-    }
-
-    /// A version 1 file: entries with their own name (offset, length) into a pool.
-    fn load_v1(f: &mut impl Read, root: PathBuf, n: usize, nl: usize) -> std::io::Result<Index> {
-        let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "not an index file");
-        let parent = read_vec_u32(f, n)?;
-        let name_off = read_vec_u32(f, n)?;
-        let mut name_len = vec![0u16; n];
-        f.read_exact(as_bytes_mut(&mut name_len))?;
-        let mut flags = vec![0u8; n];
-        f.read_exact(&mut flags)?;
-        let mut pool = vec![0u8; nl];
-        f.read_exact(&mut pool)?;
-        let text = std::str::from_utf8(&pool).map_err(|_| bad())?;
-        let mut ix = Index::empty(root);
-        ix.parent = parent;
-        ix.flags = flags;
-        ix.name_id = Vec::with_capacity(n);
-        for i in 0..n {
-            let (o, l) = (name_off[i] as usize, name_len[i] as usize);
-            let name = text.get(o..o + l).ok_or_else(bad)?;
-            if ix.parent[i] != NONE && ix.parent[i] as usize >= n {
-                return Err(bad());
-            }
-            let id = ix.names.intern(name.as_bytes());
-            ix.name_id.push(id);
-        }
-        ix.removed = ix.flags.iter().filter(|&&f| f & REMOVED != 0).count();
-        ix.index_dirs();
-        ix.shrink();
         Ok(ix)
     }
 }
@@ -1943,16 +2021,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&target);
     }
 
-    /// A change inside a folder the index leaves out does not bring its contents in.
+    /// A change inside a folder the user left out does not bring its contents in.
     #[test]
-    fn left_out_folders_stay_out_after_changes() {
+    fn user_excluded_folders_stay_out_after_changes() {
         let root = tree("skipout");
         std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
         std::fs::write(root.join("node_modules/pkg/index.js"), b"x").unwrap();
+        set_excluded(std::slice::from_ref(&root.join("node_modules")));
         let mut ix = Index::build(&root, &AtomicBool::new(false));
         std::fs::write(root.join("node_modules/yeni.js"), b"x").unwrap();
         ix.refresh_dirs(&[root.join("node_modules"), root.join("node_modules/pkg")], &AtomicBool::new(false));
         assert!(names(&ix.search("js", None, false, 100).unwrap()).is_empty());
+        set_excluded(&[]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Built-in folders, cache markers and Windows entries are indexed now; only an explicit exclusion leaves a
+    /// folder out.
+    #[test]
+    fn built_in_folders_and_cache_tags_are_indexed() {
+        let root = tree("coverage");
+        for dir in ["AppData/Local/Temp", "web/node_modules/lodash", "repo/.git/objects", "Windows/System32", "$Recycle.Bin"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in [
+            "AppData/Local/Temp/rapor.tmp",
+            "web/node_modules/lodash/rapor.js",
+            "repo/.git/objects/rapor.pack",
+            "Windows/System32/rapor.dll",
+            "$Recycle.Bin/rapor.bin",
+        ] {
+            std::fs::write(root.join(file), b"x").unwrap();
+        }
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(root.join("build/CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55").unwrap();
+        std::fs::write(root.join("build/rapor.o"), b"x").unwrap();
+        let ix = Index::build(&root, &AtomicBool::new(false));
+        let found = names(&ix.search("rapor", None, false, 100).unwrap());
+        for expected in [
+            "rapor.tmp",
+            "rapor.js",
+            "rapor.pack",
+            "rapor.dll",
+            "rapor.bin",
+            "rapor.o",
+            "Rapor.pdf",
+            "RAPOR eski.docx",
+        ] {
+            assert!(found.contains(&expected.to_string()), "{expected} missing from {found:?}");
+        }
+        assert!(!names(&ix.search("rapor", Some(&root.join("web/node_modules")), false, 10).unwrap()).is_empty());
+        assert_eq!(names(&ix.search("CACHEDIR", None, false, 10).unwrap()), ["CACHEDIR.TAG"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An index file from the old skipped-folder policy is refused so the drive is walked again whole.
+    #[test]
+    fn old_policy_index_files_are_rebuilt() {
+        let root = tree("v2");
+        let ix = Index::build(&root, &AtomicBool::new(false));
+        let file = root.with_extension("v2.rfidx");
+        ix.save(&file).unwrap();
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[..8].copy_from_slice(b"RFNIX\0\0\x02");
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(Index::load(&file).is_err(), "version 2 files are refused");
+        std::fs::remove_file(&file).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2115,7 +2249,7 @@ mod tests {
     }
 
     #[test]
-    fn caches_are_left_out_but_still_searchable_by_walking() {
+    fn built_in_folders_and_caches_are_indexed() {
         let root = tree("skip");
         std::fs::create_dir_all(root.join("web/node_modules/lodash")).unwrap();
         std::fs::write(root.join("web/node_modules/lodash/rapor.js"), b"x").unwrap();
@@ -2123,12 +2257,11 @@ mod tests {
         std::fs::write(root.join("build/CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55").unwrap();
         std::fs::write(root.join("build/rapor.o"), b"x").unwrap();
         let ix = Index::build(&root, &AtomicBool::new(false));
-        // the folders are found by name, their contents aren't indexed
         assert_eq!(names(&ix.search("node_modules", None, false, 10).unwrap()), ["node_modules"]);
-        assert_eq!(names(&ix.search("rapor", None, false, 10).unwrap()), ["RAPOR eski.docx", "Rapor.pdf"]);
-        // a search started inside one is left to the disk walk
-        assert!(ix.search("rapor", Some(&root.join("web/node_modules")), false, 10).is_none());
-        assert!(ix.search("rapor", Some(&root.join("build")), false, 10).is_none());
+        let found = names(&ix.search("rapor", None, false, 10).unwrap());
+        assert!(found.contains(&"rapor.js".to_string()) && found.contains(&"rapor.o".to_string()), "{found:?}");
+        assert_eq!(names(&ix.search("rapor", Some(&root.join("web/node_modules")), false, 10).unwrap()), ["rapor.js"]);
+        assert_eq!(names(&ix.search("rapor", Some(&root.join("build")), false, 10).unwrap()), ["rapor.o"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2159,7 +2292,7 @@ mod tests {
     }
 
     #[test]
-    fn names_are_stored_once_and_old_files_convert() {
+    fn names_are_stored_once_and_index_files_are_checked() {
         let root = tree("names");
         for d in ["a", "b", "c"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
@@ -2169,30 +2302,8 @@ mod tests {
         assert_eq!(names(&ix.search("readme", None, false, 10).unwrap()), ["README.md"; 3]);
         // "", 3 folder names, README.md and the tree's 8 names: 13, not 16
         assert_eq!(ix.distinct_names(), 13);
-        // a version 1 file (a name per entry) reads into the same index
-        let file = root.with_extension("v1.rfidx");
-        {
-            let mut f = std::fs::File::create(&file).unwrap();
-            let r = ix.root.to_string_lossy();
-            let n = ix.parent.len();
-            let mut pool = Vec::new();
-            let (mut offs, mut lens) = (Vec::new(), Vec::new());
-            for i in 0..n as u32 {
-                offs.push(pool.len() as u32);
-                lens.push(ix.name(i).len() as u16);
-                pool.extend_from_slice(ix.name(i).as_bytes());
-            }
-            f.write_all(Index::MAGIC_V1).unwrap();
-            f.write_all(&(r.len() as u32).to_le_bytes()).unwrap();
-            f.write_all(r.as_bytes()).unwrap();
-            f.write_all(&(n as u64).to_le_bytes()).unwrap();
-            f.write_all(&(pool.len() as u64).to_le_bytes()).unwrap();
-            f.write_all(as_bytes(&ix.parent)).unwrap();
-            f.write_all(as_bytes(&offs)).unwrap();
-            f.write_all(as_bytes(&lens)).unwrap();
-            f.write_all(&ix.flags).unwrap();
-            f.write_all(&pool).unwrap();
-        }
+        let file = root.with_extension("check.rfidx");
+        ix.save(&file).unwrap();
         let back = Index::load(&file).unwrap();
         assert_eq!(back.distinct_names(), 13);
         assert_eq!(back.search("readme", Some(&root.join("b")), false, 10).unwrap(), [root.join("b").join("README.md")]);
@@ -2200,6 +2311,13 @@ mod tests {
         let bytes = std::fs::read(&file).unwrap();
         std::fs::write(&file, &bytes[..bytes.len() - 3]).unwrap();
         assert!(Index::load(&file).is_err());
+        // old policy files (versions 1 and 2, built with skipped folders) are refused so the drive is rebuilt whole
+        for magic in [b"RFNIX\0\0\x01", b"RFNIX\0\0\x02"] {
+            let mut old = bytes.clone();
+            old[..8].copy_from_slice(magic);
+            std::fs::write(&file, &old).unwrap();
+            assert!(Index::load(&file).is_err());
+        }
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -2352,8 +2470,8 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// An index from a volume's MFT holds what a walk would: names in their folders, both links of a hard-linked file, folders left
-    /// out by name or as caches listed but not entered, the file system's own files left out.
+    /// An index from a volume's MFT holds what a walk would: names in their folders, both links of a hard-linked file, built-in folders
+    /// and caches included, the file system's own files left out.
     #[test]
     fn builds_from_the_mft_as_a_walk_would() {
         use crate::mft::tests::{file_name_attr, make_record, std_info};
@@ -2384,13 +2502,15 @@ mod tests {
         }
         let root = PathBuf::from("Z:\\");
         let ix = Index::from_mft(&root, &t, Some((1, 2)), &AtomicBool::new(false));
-        // the root, Proje, main.rs, node_modules, Rapor.pdf, a.txt twice, cache
-        assert_eq!(ix.live(), 8);
+        // the root, Proje, main.rs, node_modules, x.js, Rapor.pdf, a.txt twice, cache, CACHEDIR.TAG, big.o
+        assert_eq!(ix.live(), 11);
         assert_eq!(ix.search("a.txt", None, false, 10).unwrap(), [root.join("a.txt"), root.join("Proje").join("a.txt")]);
         assert_eq!(ix.search("main", None, false, 10).unwrap(), [root.join("Proje").join("main.rs")]);
-        assert!(ix.search("x.js", None, false, 10).unwrap().is_empty(), "inside a folder left out");
-        assert!(ix.search("big", None, false, 10).unwrap().is_empty(), "inside a cache folder");
-        assert_eq!(ix.search("cache", None, false, 10).unwrap(), [root.join("cache")], "the cache folder itself is found");
+        assert_eq!(ix.search("x.js", None, false, 10).unwrap(), [root.join("Proje").join("node_modules").join("x.js")]);
+        assert_eq!(ix.search("big", None, false, 10).unwrap(), [root.join("cache").join("big.o")]);
+        assert_eq!(ix.search("CACHEDIR", None, false, 10).unwrap(), [root.join("cache").join("CACHEDIR.TAG")]);
+        let cache_names = names(&ix.search("cache", None, false, 10).unwrap());
+        assert!(cache_names.contains(&"cache".to_string()) && cache_names.contains(&"CACHEDIR.TAG".to_string()), "{cache_names:?}");
         assert!(ix.search("Extend", None, true, 10).unwrap().is_empty(), "the file system's own files");
         assert!(ix.search("deleted", None, true, 10).unwrap().is_empty(), "a free record");
         assert!(ix.search("Rapor", None, false, 10).unwrap().is_empty(), "hidden");
@@ -2503,6 +2623,12 @@ mod tests {
         let excluded = vec![".config/opencode".to_string()];
         let others = ix.search_filtered(None, false, false, false, false, true, 100, None, &[], &excluded, &cancel).unwrap();
         assert!(!others.iter().any(|(_, p, _)| p.starts_with(&opencode)));
+        let exact_file = vec![".config/opencode/settings.json".to_string()];
+        let files = ix.search_filtered(None, false, false, false, false, true, 100, None, &exact_file, &[], &cancel).unwrap();
+        assert_eq!(names(&files.iter().map(|(_, p, _)| p.clone()).collect::<Vec<_>>()), ["settings.json"]);
+        let absent = vec!["rf-no-such-folder-anywhere/no-such-child".to_string()];
+        let none = ix.search_filtered(None, false, false, false, false, true, 100, None, &absent, &[], &cancel).unwrap();
+        assert!(none.is_empty());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

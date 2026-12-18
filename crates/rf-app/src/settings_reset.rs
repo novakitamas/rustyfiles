@@ -36,11 +36,12 @@ use crate::settings_nav::Sub;
 /// - `seasonal_notice`, `seasonal_strip_seen`: the seasons whose notice was already answered or sent.
 /// - `tip_answered_ms`, `tips_done`, `tips_waiting`: the tips already shown or answered.
 /// - `dock_one_switch`: set once a build with the one switch has read the file; the parts it held off are `migrate`'s business.
+/// - `index_hard_drives_offered`: the one-time turn of hard-drive indexing to on for an old file (`migrate`) was looked at.
 /// - `parts_unnamed_in_old_file`: serde-skipped, the migration's working set; never in the file to begin with.
 const KEEP_ALWAYS: &[&str] = &[
 
-    "adaptive_offered", "background_notice_due", "background_offered", "dock_one_switch", 
-    "donate_never", "donate_next_ms", "donate_seen", "first_start_ms", "live_wallpaper_notice_due", 
+    "adaptive_offered", "background_notice_due", "background_offered", "dock_one_switch", "index_hard_drives_offered",
+    "donate_never", "donate_next_ms", "donate_seen", "first_start_ms", "live_wallpaper_notice_due",
     "live_wallpaper_offered", "parts_unnamed_in_old_file", "quick_setup_clicked", 
     "seasonal_notice", "seasonal_strip_seen", "star_asked", "starts", "tip_answered_ms", 
     "tips_done", "tips_waiting", 
@@ -214,8 +215,8 @@ const FIELD_NAMES: &[&str] = &[
     "sidebar_drive_bars", "sidebar_drive_free", "sidebar_network_drives_apart", "sidebar_tree", 
     "sidebar_tree_follow", "address_commands", "address_real_names", "browse_archives", 
     "archives_open_in", "quick_compress", "quick_extract", "plain_drag", "spring_folders", 
-    "own_thumbnails", "open_after_extract", "extract_taken", "search_index", "name_index", "index_excluded", 
-    "index_hard_drives", "index_drives", "index_clouds", "ide_button", "ide_path", "terminal_path", 
+    "own_thumbnails", "open_after_extract", "extract_taken", "search_index", "search_use_everything", "name_index", "index_excluded",
+    "index_hard_drives", "index_hard_drives_offered", "index_drives", "index_clouds", "ide_button", "ide_path", "terminal_path",
     "terminal_profile", "text_editor_path", "git_path", "git_integration", "show_flatten", 
     "directlook_enabled", "space_quicklook", "look_pictures_open", "quick_search", 
     "quick_search_keys", "web_search", "quick_search_bookmarks", "quick_search_file_limit", 
@@ -277,7 +278,7 @@ const FIELDS_ON: &[(Sub, &[&str])] = &[
     (Sub::Shortcuts, &["keybindings", "palette_folder_history", "snip_autosave"]),
     (Sub::Scrolling, &["smooth_scroll"]),
     (Sub::HyperSearch, &["quick_search", "quick_search_bookmarks", "quick_search_file_limit", "quick_search_keys", "quick_search_recent", "web_search"]),
-    (Sub::FileSearch, &["index_clouds", "index_drives", "index_excluded", "index_hard_drives", "name_index", "search_index"]),
+    (Sub::FileSearch, &["index_clouds", "index_drives", "index_excluded", "index_hard_drives", "name_index", "search_index", "search_use_everything"]),
     (Sub::DockGeneral, &["dock_adaptive_tone", "dock_all_monitors", "dock_apps_left", "dock_autohide", "dock_autohide_delay", "dock_autohide_slide", "dock_autohide_windows", "dock_backdrop_always", "dock_corner_radius", "dock_enabled", "dock_gap_menu", "dock_hypertask", "dock_labels", "dock_lively", "dock_lock_icons", "dock_magnify", "dock_maximized_backdrop", "dock_minimize_flight", "dock_opaque", "dock_performance", "dock_pins_left", "dock_position", "dock_preview_size", "dock_reserve", "dock_scroll_volume", "dock_show_desktop", "dock_side_same", "dock_side_size", "dock_side_tall", "dock_size", "dock_start_grow", "dock_switcher_hover_selects", "dock_tray_compact", "dock_tray_two_rows", "dock_weather_location", "shell_desktop_cover", "shell_hide_taskbar", "shell_own_switcher", "shell_taskbar_fully_hidden", "shell_tray_host", "shell_win_key"]),
     (Sub::DockLeft, &["dock_own_start", "dock_search", "dock_search_hypersearch", "dock_start_main_only", "dock_start_recommended", "dock_weather_location"]),
     (Sub::DockMiddle, &["dock_app_badges", "dock_app_menu", "dock_apps_where", "dock_compact_when_thin", "dock_hide_downloads", "dock_hide_recycle_bin", "dock_hover_previews", "dock_ignored_apps", "dock_preview_middle_close", "dock_running_divider", "dock_thin_when_maximized"]),
