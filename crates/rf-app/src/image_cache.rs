@@ -530,9 +530,13 @@ impl ImageCache {
         } else {
             key_of(&[&"ext", &ext, &size])
         };
-        // a split archive's part asks for the archive's icon, through a stand-in file of that type
+        // a split archive's part asks for the archive's icon, through a stand-in file of that type.
+        // Every shared (non-per-file) icon asks the local stand-in, never the first real folder/file:
+        // a cloud placeholder or special shell folder there would put its own badge into the picture
+        // every plain folder shares (Program Files kept a correct icon only because its READONLY
+        // mark gave it a per-folder slot).
         let part = crate::icons::part_of_archive(e).is_some();
-        let path = if remote || part { rf_win::thumbs::stand_in(e.is_dir(), ext) } else { dir.join(&*e.name) };
+        let path = if remote || part || !unique { rf_win::thumbs::stand_in(e.is_dir(), ext) } else { dir.join(&*e.name) };
         // Per-file icons (exe/lnk/…) are unbounded in number: keep them in the LRU too.
         let r = self.lookup(key, || Request::new(key, path, size, Kind::Icon), unique);
         self.evict_over_budget();
@@ -965,7 +969,9 @@ impl ImageCache {
             key_of(&[&"extL", &ext, &key_size])
         };
         let part = crate::icons::part_of_archive(e).is_some();
-        let path = if sftp || part { rf_win::thumbs::stand_in(e.is_dir(), ext) } else { dir.join(&*e.name) };
+        // Shared icons take the local stand-in (as in `native_icon`/`windows_icon`), while a content
+        // thumbnail or a per-file icon still asks the shell about the real item.
+        let path = if sftp || part || (!own && !wants_thumb) { rf_win::thumbs::stand_in(e.is_dir(), ext) } else { dir.join(&*e.name) };
         let kind = if wants_thumb { Kind::Thumbnail } else { Kind::Icon };
         // every per-file picture (an exe's or a shortcut's icon too) is in the LRU, or browsing
         // folders of programs would keep them all until the app closes
@@ -1002,7 +1008,7 @@ impl ImageCache {
             key_of(&[&"winIconExt", &crate::icons::icon_ext(e), &key_size])
         };
         let part = crate::icons::part_of_archive(e).is_some();
-        let path = if sftp || part { rf_win::thumbs::stand_in(e.is_dir(), crate::icons::icon_ext(e)) } else { dir.join(&*e.name) };
+        let path = if sftp || part || !own { rf_win::thumbs::stand_in(e.is_dir(), crate::icons::icon_ext(e)) } else { dir.join(&*e.name) };
         let r = self.lookup(key, || Request::new(key, path, size, Kind::Icon), own);
         if own {
             self.evict_over_budget();

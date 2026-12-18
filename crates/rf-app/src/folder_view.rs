@@ -10450,7 +10450,7 @@ impl FolderView {
             let picture = item_icon(cx, &f.path, &names, Category::Folder, "", true, 28.);
             pinned_grid = pinned_grid.child(
                 card(("pin", i).into())
-                    .child(home_icon(picture.or(shell_icon), f.icon, 28., (!windows_file_explorer_theme).then_some(p.accent)))
+                    .child(home_icon(picture.or(shell_icon), f.icon, 28., (!windows_file_explorer_theme).then_some(crate::workspace::pinned_icon_color(f.icon, p))))
                     .child(div().text_sm().child(labels[i].clone()))
                     .when(picked(&path), |d| d.bg(p.selection).border_color(p.accent))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(path.clone(), ev, cx)))

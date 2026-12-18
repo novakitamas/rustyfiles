@@ -35,6 +35,25 @@ mod sidebar_groups_view;
 #[path = "bookmarks_bar.rs"]
 mod bookmarks_bar;
 
+/// Colour of a pinned item's line icon: the palette's kind colours (Desktop blue, Downloads green, Documents blue,
+/// Pictures purple, Music orange, Videos red, Trash red, terminal/folders their own) so pins are coloured even when
+/// the Windows accent is neutral (black/white).
+pub(crate) fn pinned_icon_color(icon: L, p: &Palette) -> Hsla {
+    use crate::icons::Category as C;
+    let cat = match icon {
+        L::Monitor => C::Document,
+        L::Download => C::Spreadsheet,
+        L::FileText => C::Document,
+        L::Image => C::Image,
+        L::Music => C::Audio,
+        L::Video => C::Video,
+        L::SquareTerminal => C::Code,
+        L::Trash => C::Pdf,
+        _ => C::Folder,
+    };
+    theme::kind_color(cat, p.dark)
+}
+
 /// Payload while a pinned sidebar entry is dragged (reordering).
 #[derive(Clone)]
 struct PinDrag {
@@ -7809,9 +7828,9 @@ impl Workspace {
         let position = cx.global::<crate::settings::Settings>().recycle_pin_position.unwrap_or(len).min(len);
         let active = self.active_tab().read(cx).location() == &Location::RecycleBin;
         let accent = p.accent;
-        // in the accent like the other pinned items, instead of the muted grey used beside Settings at the bottom
+        // in colour like the other pinned items, instead of the muted grey used beside Settings at the bottom
         let item = self.sidebar_item(
-            "sb-recycle".into(), L::Trash, p.accent, t!("Geri Dönüşüm Kutusu").into(),
+            "sb-recycle".into(), L::Trash, pinned_icon_color(L::Trash, p), t!("Geri Dönüşüm Kutusu").into(),
             Location::RecycleBin, active, true, None, p, cx, &["user-trash"],
         );
         div().id("sb-recycle-pin-wrap").flex_shrink_0()
@@ -8022,7 +8041,19 @@ impl Workspace {
             let drag = PinDrag { ix: i, path: f.path.clone(), title: title.clone().into() };
             let target_path = f.path.clone();
             let recycle_target = f.path.clone();
-            let item = self.sidebar_item(("sb-pin", i).into(), f.icon, p.accent, title, loc, active, true, None, p, cx, crate::icon_theme::FOLDER_NAMES);
+            let item = self.sidebar_item(
+                ("sb-pin", i).into(),
+                f.icon,
+                pinned_icon_color(f.icon, p),
+                title,
+                loc,
+                active,
+                true,
+                None,
+                p,
+                cx,
+                crate::icon_theme::FOLDER_NAMES,
+            );
             // drag a pin onto another to reorder
             head = head.child(
                 div()
