@@ -4925,6 +4925,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     part_at(v.len(), Sub::FileSearch);
     v.push(card(
         p,
+        L::Eye,
+        t!("Aramada gizli dosyaları göster"),
+        Some(t!("Ctrl+Shift+E ile açılan dosya aramasında gizli dosya ve klasörleri de listeler. Dosya görünümündeki \"Gizli öğeleri göster\" ayarından bağımsızdır.")),
+        sw("search-show-hidden", p, s.search_show_hidden, |s, v| s.search_show_hidden = v),
+    ));
+    v.push(card(
+        p,
         L::Search,
         t!("Aramada Windows dizinini kullan"),
         Some(t!("Dizinlenmiş klasörlerde dosya içerikleri de aranır ve kind:picture, size:>10MB gibi filtreler çalışır")),

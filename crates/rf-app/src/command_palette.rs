@@ -545,7 +545,7 @@ impl CommandPalette {
             return;
         }
         let settings = cx.global::<crate::settings::Settings>();
-        let include_hidden = settings.show_hidden;
+        let include_hidden = settings.search_show_hidden;
         let use_everything = settings.search_use_everything;
         // 0 = every match: the modal's virtualized list shows all findings like Everything's window.
         let request = rf_win::search_engine::SearchRequest { query: parsed, include_hidden, max_results: 0, use_everything };

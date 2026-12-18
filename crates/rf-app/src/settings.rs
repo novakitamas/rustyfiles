@@ -1759,6 +1759,8 @@ pub struct Settings {
     /// default; the Rust query engine still filters and ranks every result. Folder sizes and Quick Jump have their own
     /// Everything settings.
     pub search_use_everything: bool,
+    /// Include hidden files and folders in the Ctrl+Shift+E file search, independent of [`Self::show_hidden`] for file views.
+    pub search_show_hidden: bool,
     /// Our own name index of the local drives: searching in subfolders takes milliseconds.
     pub name_index: bool,
     /// Folders left out of the name index (searching inside them walks the disk).
@@ -2479,6 +2481,7 @@ impl Default for Settings {
             open_after_extract: false,
             search_index: true,
             search_use_everything: false,
+            search_show_hidden: false,
             name_index: true,
             index_excluded: Vec::new(),
             index_hard_drives: true,
@@ -3652,6 +3655,15 @@ mod tests {
         assert!(!super::Settings::parse_lenient("theme = \"dark\"\n").unwrap().search_use_everything);
         assert!(super::Settings::parse_lenient("search_use_everything = true\n").unwrap().search_use_everything);
         assert!(!super::Settings::parse_lenient("search_use_everything = \"yes\"\n").unwrap().search_use_everything, "a wrong value falls back to off");
+    }
+
+    #[test]
+    fn search_hidden_switch_defaults_off_and_keeps_an_explicit_on() {
+        assert!(!super::Settings::default().search_show_hidden);
+        assert!(!super::Settings::parse_lenient("theme = \"dark\"\n").unwrap().search_show_hidden);
+        assert!(super::Settings::parse_lenient("search_show_hidden = true\n").unwrap().search_show_hidden);
+        assert!(!super::Settings::parse_lenient("show_hidden = true\n").unwrap().search_show_hidden, "the file-view switch is separate");
+        assert!(!super::Settings::parse_lenient("search_show_hidden = \"yes\"\n").unwrap().search_show_hidden, "a wrong value falls back to off");
     }
 
     #[test]
