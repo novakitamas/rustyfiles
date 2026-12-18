@@ -1017,15 +1017,36 @@ impl Index {
 
     /// The full path of node `i`.
     pub fn path(&self, i: u32) -> PathBuf {
-        let mut parts = Vec::new();
+        // Stack storage for normal depths (Windows paths rarely go past a few dozen folders); no per-path parts Vec.
+        let mut parts = [""; 64];
+        let mut overflow: Vec<&str> = Vec::new();
+        let mut depth = 0usize;
+        let mut total = self.root.as_os_str().len() + 1;
         let mut j = i;
         while j != 0 && j != NONE {
-            parts.push(self.name(j));
+            let part = self.name(j);
+            total += part.len() + 1;
+            if depth < parts.len() {
+                parts[depth] = part;
+            } else {
+                overflow.push(part);
+            }
+            depth += 1;
             j = self.parent[j as usize];
         }
-        let mut p = self.root.clone();
-        for part in parts.iter().rev() {
-            p.push(part);
+        let mut p = PathBuf::with_capacity(total);
+        p.push(&self.root);
+        if overflow.is_empty() {
+            for part in parts[..depth].iter().rev() {
+                p.push(part);
+            }
+        } else {
+            for part in overflow.iter().rev() {
+                p.push(part);
+            }
+            for part in parts.iter().rev() {
+                p.push(part);
+            }
         }
         p
     }
@@ -1386,7 +1407,7 @@ impl Index {
             if cancel.load(Ordering::Relaxed) {
                 return Some(Vec::new());
             }
-            let mut scored: Vec<(i32, u32)> = parts.into_iter().flatten().collect();
+            let scored: Vec<(i32, u32)> = parts.into_iter().flatten().collect();
             if scored.is_empty() {
                 return Some(Vec::new());
             }
@@ -1395,9 +1416,6 @@ impl Index {
                     kept[k as usize / 64] |= 1 << (k % 64);
                 }
             } else {
-                const KEEP_NAMES: usize = 600;
-                scored.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-                scored.truncate(KEEP_NAMES);
                 let mut scores = vec![i32::MIN; names];
                 for (sc, k) in &scored {
                     scores[*k as usize] = *sc;
@@ -1422,8 +1440,11 @@ impl Index {
                 s.spawn(move || {
                     // Keep at most `max` best entries per worker (the union holds the overall best): a filter-only
                     // query such as `folder: local` must not collect millions of paths only to throw them away.
+                    // An unlimited search keeps every match instead, without the heap's extra cost.
+                    let unlimited = max == usize::MAX;
                     let mut best: std::collections::BinaryHeap<(std::cmp::Reverse<i32>, u32, u32)> =
-                        std::collections::BinaryHeap::with_capacity(max);
+                        std::collections::BinaryHeap::with_capacity(if unlimited { 0 } else { max.min(hi.saturating_sub(lo.max(1))) });
+                    let mut unbounded = Vec::new();
                     for i in lo.max(1)..hi {
                         if cancel.load(Ordering::Relaxed) {
                             break;
@@ -1456,16 +1477,24 @@ impl Index {
                             continue;
                         }
                         if let Some(depth) = self.valid_depth(i as u32, include_hidden, under) {
-                            let key = (std::cmp::Reverse(sc), depth, i as u32);
-                            if best.len() < max {
-                                best.push(key);
-                            } else if best.peek().is_some_and(|worst| key < *worst) {
-                                best.pop();
-                                best.push(key);
+                            if unlimited {
+                                unbounded.push((sc, depth, i as u32));
+                            } else {
+                                let key = (std::cmp::Reverse(sc), depth, i as u32);
+                                if best.len() < max {
+                                    best.push(key);
+                                } else if best.peek().is_some_and(|worst| key < *worst) {
+                                    best.pop();
+                                    best.push(key);
+                                }
                             }
                         }
                     }
-                    found.lock().unwrap().extend(best.into_iter().map(|(std::cmp::Reverse(sc), depth, id)| (sc, depth, id)));
+                    if unlimited {
+                        found.lock().unwrap().extend(unbounded);
+                    } else {
+                        found.lock().unwrap().extend(best.into_iter().map(|(std::cmp::Reverse(sc), depth, id)| (sc, depth, id)));
+                    }
                 });
             }
         });
@@ -1473,8 +1502,27 @@ impl Index {
             return Some(Vec::new());
         }
         let mut hits = found.into_inner().unwrap();
-        hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        Some(hits.into_iter().take(max).map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect())
+        let take = if max == usize::MAX { hits.len() } else { hits.len().min(max) };
+        if max != usize::MAX {
+            hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            hits.truncate(take);
+        }
+        if hits.len() < 4096 {
+            return Some(hits.into_iter().map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect());
+        }
+        // Building path strings is allocation-heavy: split the hits across the same worker count.
+        let per = hits.len().div_ceil(threads).max(1);
+        let flags = &self.flags;
+        let parts: Vec<Vec<(i32, PathBuf, bool)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = hits
+                .chunks(per)
+                .map(|chunk| {
+                    s.spawn(move || chunk.iter().map(|&(sc, _, i)| (sc, self.path(i), flags[i as usize] & DIR != 0)).collect::<Vec<_>>())
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        Some(parts.into_iter().flatten().collect())
     }
 
     fn depth(&self, mut i: u32) -> u32 {

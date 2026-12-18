@@ -215,8 +215,6 @@ enum Row {
     Folder(PathBuf),
     /// An index into `tabs`.
     Tab(usize),
-    /// An index into `search.hits`.
-    Search(usize),
 }
 
 #[derive(Default)]
@@ -251,6 +249,8 @@ const VISIBLE: usize = 12;
 /// A row's height and the gap between two rows.
 const ROW_H: f32 = 34.;
 const ROW_GAP: f32 = 2.;
+/// A search row's pitch in the virtualized list: the row plus the gap below it.
+const SEARCH_ROW_H: f32 = ROW_H + ROW_GAP;
 /// At most this many past folders among the commands (the folder-only mode lists [`VISIBLE`]).
 const FOLDERS_AMONG_COMMANDS: usize = 5;
 
@@ -266,6 +266,8 @@ pub struct CommandPalette {
     selected: usize,
     /// The list's scroll place (the tab search and file search can be longer than what shows).
     scroll: ScrollHandle,
+    /// The search modal's virtualized list scroll place (it can hold tens of thousands of hits).
+    search_scroll: UniformListScrollHandle,
     search: SearchState,
     images: Entity<crate::image_cache::ImageCache>,
     /// The search modal's preview pane, created the first time Ctrl+Space asks for it.
@@ -422,6 +424,19 @@ fn filter(mode: PaletteMode, cmds: &[Cmd], folders: &[crate::folder_history::Vis
 }
 
 impl CommandPalette {
+    fn reset_scroll(&mut self) {
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.search_scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn scroll_selected(&self) {
+        if self.mode == PaletteMode::Search {
+            self.search_scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
+        } else {
+            self.scroll.scroll_to_item(self.selected);
+        }
+    }
+
     /// `folders`: the remembered folders, most recent first (`folder_history::snapshot`); unused when the mode lists none.
     pub fn new(
         mode: PaletteMode,
@@ -456,6 +471,7 @@ impl CommandPalette {
             path: None,
             selected: 0,
             scroll: ScrollHandle::new(),
+            search_scroll: UniformListScrollHandle::new(),
             search: SearchState::default(),
             images,
             preview: None,
@@ -474,7 +490,7 @@ impl CommandPalette {
         self.path = None;
         self.filtered.clear();
         self.selected = 0;
-        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.reset_scroll();
         self.input.update(cx, |s, cx| {
             s.set_value("search ", window, cx);
             s.set_selected_range(7..7, cx);
@@ -495,7 +511,7 @@ impl CommandPalette {
         self.path = as_path(&raw).filter(|_| self.mode != PaletteMode::Tabs).map(|_| PathBuf::from(raw.trim().trim_matches('"')));
         self.filtered = if self.mode == PaletteMode::Tabs { filter_tabs(&self.tabs, &raw.trim().to_lowercase()) } else { filter(self.mode, &self.cmds, &self.folders, &raw) };
         self.selected = 0;
-        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.reset_scroll();
         cx.notify();
     }
 
@@ -520,7 +536,7 @@ impl CommandPalette {
         self.search.truncated = false;
         self.search.elapsed = Duration::ZERO;
         self.selected = 0;
-        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.reset_scroll();
         if blank {
             if self.preview_open {
                 self.clear_preview_target(cx);
@@ -531,7 +547,8 @@ impl CommandPalette {
         let settings = cx.global::<crate::settings::Settings>();
         let include_hidden = settings.show_hidden;
         let use_everything = settings.search_use_everything;
-        let request = rf_win::search_engine::SearchRequest { query: parsed, include_hidden, max_results: 200, use_everything };
+        // 0 = every match: the modal's virtualized list shows all findings like Everything's window.
+        let request = rf_win::search_engine::SearchRequest { query: parsed, include_hidden, max_results: 0, use_everything };
         let cancel = Arc::new(AtomicBool::new(false));
         self.search.cancel = Some(cancel.clone());
         self.search.pending = true;
@@ -558,9 +575,9 @@ impl CommandPalette {
         self.search.scope_not_indexed = response.scope_not_indexed;
         self.search.truncated = response.truncated;
         self.search.elapsed = response.elapsed;
-        self.filtered = (0..self.search.hits.len()).map(Row::Search).collect();
+        self.filtered.clear();
         self.selected = 0;
-        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.reset_scroll();
         if self.preview_open {
             self.refresh_preview(cx);
         }
@@ -569,6 +586,9 @@ impl CommandPalette {
 
     /// The hit the keyboard is standing on in Search mode (also respecting the optional path row).
     fn selected_search_hit(&self) -> Option<&rf_win::search_engine::SearchHit> {
+        if self.mode != PaletteMode::Search {
+            return None;
+        }
         let mut ix = self.selected;
         if self.path.is_some() {
             if ix == 0 {
@@ -576,10 +596,7 @@ impl CommandPalette {
             }
             ix -= 1;
         }
-        match self.filtered.get(ix) {
-            Some(Row::Search(hi)) => self.search.hits.get(*hi),
-            _ => None,
-        }
+        self.search.hits.get(ix)
     }
 
     fn ensure_preview(&mut self, cx: &mut Context<Self>) -> Entity<crate::preview::Preview> {
@@ -869,6 +886,9 @@ impl CommandPalette {
 
     /// The rows drawn (and walked by Up/Down): the path row and the listed others (`listed`).
     fn rows(&self) -> usize {
+        if self.mode == PaletteMode::Search {
+            return self.search.hits.len() + usize::from(self.path.is_some());
+        }
         listed(self.mode, self.filtered.len()) + usize::from(self.path.is_some())
     }
 
@@ -881,6 +901,12 @@ impl CommandPalette {
             }
             ix -= 1;
         }
+        if self.mode == PaletteMode::Search {
+            if let Some(hit) = self.search.hits.get(ix) {
+                cx.emit(PaletteEvent::OpenPath { path: hit.path.clone(), is_dir: hit.is_dir });
+            }
+            return;
+        }
         match self.filtered.get(ix) {
             Some(Row::Cmd(ci)) => {
                 if self.cmds[*ci].special == CmdSpecial::EnterSearch {
@@ -890,11 +916,6 @@ impl CommandPalette {
                 }
             }
             Some(Row::Folder(p)) => cx.emit(PaletteEvent::Navigate(p.clone())),
-            Some(Row::Search(hi)) => {
-                if let Some(hit) = self.search.hits.get(*hi) {
-                    cx.emit(PaletteEvent::OpenPath { path: hit.path.clone(), is_dir: hit.is_dir });
-                }
-            }
             Some(Row::Tab(ti)) => {
                 let t = &self.tabs[*ti];
                 cx.emit(PaletteEvent::Tab { closed: t.closed, id: t.id })
@@ -907,6 +928,7 @@ impl CommandPalette {
         let sel = ix == self.selected;
         h_flex()
             .id(("pal", ix))
+            .w_full()
             .h(px(ROW_H))
             .flex_shrink_0()
             .px_3()
@@ -938,57 +960,88 @@ impl CommandPalette {
             }))
             .into_any_element()
     }
+
+    /// The rows of the full file-search list the virtualized list asks for (only the visible range is built).
+    fn render_search_rows(&mut self, range: std::ops::Range<usize>, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        range
+            .filter_map(|ix| {
+                let (icon, label, detail) = {
+                    let hit = self.search.hits.get(ix)?;
+                    let detail = hit.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                    (if hit.is_dir { L::Folder } else { L::File }, hit.name.clone(), detail)
+                };
+                Some(div().w_full().pb(px(ROW_GAP)).child(self.row(ix, icon, label, detail.into(), p, cx)).into_any_element())
+            })
+            .collect()
+    }
 }
 
 impl Render for CommandPalette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
+        let search_mode = self.mode == PaletteMode::Search;
         // (as high as `VISIBLE` rows at most: a longer list scrolls, and the row the keyboard is on is kept in view)
-        let mut list = v_flex()
-            .id("palette-list")
-            .gap(px(ROW_GAP))
-            .max_h(px(VISIBLE as f32 * ROW_H + (VISIBLE - 1) as f32 * ROW_GAP))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll);
-        let mut ix = 0;
-        if let Some(path) = self.path.clone() {
-            list = list.child(self.row(ix, L::FolderOpen, format!("{} {}", crate::t!("Git:"), path.display()), "Enter".into(), &p, cx));
-            ix += 1;
-        }
-        let visible: Vec<Row> = self.filtered.iter().take(listed(self.mode, self.filtered.len())).cloned().collect();
-        let scrolls = visible.len() > VISIBLE;
-        for r in visible {
-            let (icon, label, keys): (L, String, SharedString) = match r {
-                Row::Cmd(ci) => {
-                    let c = &self.cmds[ci];
-                    (c.icon, c.label.to_string(), c.keys.into())
-                }
-                Row::Folder(path) => (
-                    L::Folder,
-                    rf_core::history::display_name(&path),
-                    path.to_string_lossy().into_owned().into(),
-                ),
-                Row::Search(hi) => {
-                    let hit = &self.search.hits[hi];
-                    let detail = hit.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-                    (if hit.is_dir { L::Folder } else { L::File }, hit.name.clone(), detail.into())
-                }
-                // (a closed tab says so before its place)
-                Row::Tab(ti) => {
-                    let t = &self.tabs[ti];
-                    let detail = if t.closed { format!("{} · {}", crate::t!("Kapatıldı"), t.detail) } else { t.detail.clone() };
-                    (if t.closed { L::RotateCcw } else { L::PanelTop }, t.label.clone(), detail.into())
-                }
+        let (list, scrolls): (AnyElement, bool) = if search_mode {
+            let count = self.rows();
+            let pal = p;
+            let list = if count == 0 {
+                div().into_any_element()
+            } else {
+                uniform_list("palette-search-list", count, cx.processor(move |this, range, _, cx| this.render_search_rows(range, &pal, cx)))
+                    .track_scroll(&self.search_scroll)
+                    .w_full()
+                    .h(px(count.min(VISIBLE) as f32 * SEARCH_ROW_H))
+                    .into_any_element()
             };
-            list = list.child(self.row(ix, icon, label, keys, &p, cx));
-            ix += 1;
-        }
+            (list, count > VISIBLE)
+        } else {
+            let mut list = v_flex()
+                .id("palette-list")
+                .gap(px(ROW_GAP))
+                .max_h(px(VISIBLE as f32 * ROW_H + (VISIBLE - 1) as f32 * ROW_GAP))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll);
+            let mut ix = 0;
+            if let Some(path) = self.path.clone() {
+                list = list.child(self.row(ix, L::FolderOpen, format!("{} {}", crate::t!("Git:"), path.display()), "Enter".into(), &p, cx));
+                ix += 1;
+            }
+            let visible: Vec<Row> = self.filtered.iter().take(listed(self.mode, self.filtered.len())).cloned().collect();
+            let scrolls = visible.len() > VISIBLE;
+            for r in visible {
+                let (icon, label, keys): (L, String, SharedString) = match r {
+                    Row::Cmd(ci) => {
+                        let c = &self.cmds[ci];
+                        (c.icon, c.label.to_string(), c.keys.into())
+                    }
+                    Row::Folder(path) => (
+                        L::Folder,
+                        rf_core::history::display_name(&path),
+                        path.to_string_lossy().into_owned().into(),
+                    ),
+                    // (a closed tab says so before its place)
+                    Row::Tab(ti) => {
+                        let t = &self.tabs[ti];
+                        let detail = if t.closed { format!("{} · {}", crate::t!("Kapatıldı"), t.detail) } else { t.detail.clone() };
+                        (if t.closed { L::RotateCcw } else { L::PanelTop }, t.label.clone(), detail.into())
+                    }
+                };
+                list = list.child(self.row(ix, icon, label, keys, &p, cx));
+                ix += 1;
+            }
+            (list.into_any_element(), scrolls)
+        };
         let preview_open = self.mode == PaletteMode::Search && self.preview_open && self.preview.is_some();
         let viewport = window.viewport_size();
         let max_card = (f32::from(viewport.width) - 32.).max(420.);
         let card_w = if preview_open { 1000_f32.min(max_card) } else { 580_f32.min(max_card) };
         let preview_w = (card_w * 0.4).clamp(240., 390.);
         let preview_h = (f32::from(viewport.height) - 140.).clamp(240., 480.);
+        let scrollbar = if search_mode {
+            gpui_kit::component::scroll::Scrollbar::vertical(&self.search_scroll).id("palette-scrollbar").mode(gpui_kit::component::scroll::ScrollbarMode::Always)
+        } else {
+            gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll).id("palette-scrollbar").mode(gpui_kit::component::scroll::ScrollbarMode::Always)
+        };
         let left = v_flex()
             .flex_1()
             .min_w_0()
@@ -1015,9 +1068,7 @@ impl Render for CommandPalette {
                             ),
                     ),
             )
-            .child(div().relative().child(list).when(scrolls, |d| {
-                d.child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll).id("palette-scrollbar").mode(gpui_kit::component::scroll::ScrollbarMode::Always))
-            }))
+            .child(div().relative().w_full().child(list).when(scrolls, |d| d.child(scrollbar)))
             .when(self.mode == PaletteMode::Search && self.rows() > 0, |d| d.child(self.search_footer(&p)))
             .when(self.rows() == 0, |d| {
                 if self.mode == PaletteMode::Search {
@@ -1097,14 +1148,14 @@ impl Render for CommandPalette {
                             }
                             "down" if n > 0 => {
                                 this.selected = (this.selected + 1) % n;
-                                this.scroll.scroll_to_item(this.selected);
+                                this.scroll_selected();
                                 this.refresh_preview(cx);
                                 cx.stop_propagation();
                                 cx.notify();
                             }
                             "up" if n > 0 => {
                                 this.selected = (this.selected + n - 1) % n;
-                                this.scroll.scroll_to_item(this.selected);
+                                this.scroll_selected();
                                 this.refresh_preview(cx);
                                 cx.stop_propagation();
                                 cx.notify();

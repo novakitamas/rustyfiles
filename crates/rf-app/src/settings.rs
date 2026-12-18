@@ -1145,7 +1145,8 @@ pub struct Settings {
     /// The last searches run with Enter (newest first, ten at most): offered under the empty
     /// search box.
     pub search_history: Vec<String>,
-    /// The most hits one search returns. Set in settings.toml for folders and shares with more files than the default holds.
+    /// The most hits one folder (or share) search returns. Set in settings.toml for folders and shares with more files
+    /// than the default holds.
     #[serde(default = "default_search_max_results", skip_serializing_if = "is_default_search_max_results")]
     pub search_max_results: usize,
     /// Buttons of the command bar that are hidden ("new", "cut", "copy", "paste", "rename",
@@ -1754,8 +1755,9 @@ pub struct Settings {
     pub open_after_extract: bool,
     /// Search through the Windows Search index (contents, AQS) where the folder is indexed.
     pub search_index: bool,
-    /// In the Ctrl+Shift+E file search, also ask Everything's index for candidates when Everything is running. The Rust
-    /// query engine still filters and ranks every result; folder sizes and Quick Jump have their own Everything settings.
+    /// In the Ctrl+Shift+E file search, also ask Everything's index for candidates when Everything is running. Off by
+    /// default; the Rust query engine still filters and ranks every result. Folder sizes and Quick Jump have their own
+    /// Everything settings.
     pub search_use_everything: bool,
     /// Our own name index of the local drives: searching in subfolders takes milliseconds.
     pub name_index: bool,
@@ -2476,7 +2478,7 @@ impl Default for Settings {
             archives_open_in: ArchiveOpen::Here,
             open_after_extract: false,
             search_index: true,
-            search_use_everything: true,
+            search_use_everything: false,
             name_index: true,
             index_excluded: Vec::new(),
             index_hard_drives: true,
@@ -3645,11 +3647,11 @@ mod tests {
     }
 
     #[test]
-    fn search_everything_switch_defaults_on_and_keeps_an_explicit_off() {
-        assert!(super::Settings::default().search_use_everything);
-        assert!(super::Settings::parse_lenient("theme = \"dark\"\n").unwrap().search_use_everything);
-        assert!(!super::Settings::parse_lenient("search_use_everything = false\n").unwrap().search_use_everything);
-        assert!(super::Settings::parse_lenient("search_use_everything = \"yes\"\n").unwrap().search_use_everything, "a wrong value falls back to on");
+    fn search_everything_switch_defaults_off_and_keeps_an_explicit_on() {
+        assert!(!super::Settings::default().search_use_everything);
+        assert!(!super::Settings::parse_lenient("theme = \"dark\"\n").unwrap().search_use_everything);
+        assert!(super::Settings::parse_lenient("search_use_everything = true\n").unwrap().search_use_everything);
+        assert!(!super::Settings::parse_lenient("search_use_everything = \"yes\"\n").unwrap().search_use_everything, "a wrong value falls back to off");
     }
 
     #[test]

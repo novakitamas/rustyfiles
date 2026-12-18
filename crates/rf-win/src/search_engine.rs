@@ -3,12 +3,11 @@
 //! The name index already stores every file and folder of indexed roots (see [`crate::nameindex`]); this module applies a
 //! compiled [`rf_core::search_query::QueryPlan`] over every matching ready root in one scan: all name terms, exact quoted terms,
 //! excluded terms, extension/type filters, folder/file-only flags, path component terms, and a folder scope. Hidden entries stay in
-//! the index and are filtered here using the caller's shown-hidden setting. When the `search_use_everything` setting is on and
-//! Everything is running, its index also supplies candidate paths; this engine still validates, ranks and deduplicates every
-//! candidate against the full parsed query in Rust. It never touches the UI thread and never walks the disk; callers run it in the
-//! background and pass a cancel token.
+//! the index and are filtered here using the caller's shown-hidden setting. When the `search_use_everything` setting is on
+//! (off by default) and Everything is running, its index also supplies candidate paths; this engine still validates, ranks
+//! and deduplicates every candidate against the full parsed query in Rust. It never touches the UI thread and never walks
+//! the disk; callers run it in the background and pass a cancel token.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -26,9 +25,12 @@ pub struct SearchRequest {
     pub use_everything: bool,
 }
 
+/// The default hit limit: 0 means no limit (the file-search modal lists every match, as Everything's window does).
+pub const DEFAULT_MAX_RESULTS: usize = 0;
+
 impl Default for SearchRequest {
     fn default() -> Self {
-        Self { query: ParsedQuery::default(), include_hidden: false, max_results: 200, use_everything: true }
+        Self { query: ParsedQuery::default(), include_hidden: false, max_results: DEFAULT_MAX_RESULTS, use_everything: false }
     }
 }
 
@@ -381,7 +383,7 @@ fn supplement_with_everything(
     if cancel.load(Ordering::Relaxed) {
         return true;
     }
-    let limit = max.saturating_mul(4).clamp(200, 1000);
+    let limit = if max == usize::MAX { u32::MAX as usize } else { max.saturating_mul(4).max(200) };
     let found = crate::everything::search_expression(&expression, dirs_only, limit);
     if found.len() >= limit {
         *truncated = true;
@@ -443,7 +445,7 @@ pub fn search(request: &SearchRequest, cancel: &AtomicBool) -> SearchResponse {
     let name_filter_needed = query.has_name_filter();
     let rank_fn: Option<crate::nameindex::NameRank<'_>> = name_filter_needed.then_some(&rank);
 
-    let max = request.max_results.max(1);
+    let max = if request.max_results == 0 { usize::MAX } else { request.max_results };
     let fetch = max.saturating_add(1);
     let dirs_only = query.folders_only;
     let files_only = query.files_only;
@@ -530,35 +532,174 @@ pub fn search(request: &SearchRequest, cancel: &AtomicBool) -> SearchResponse {
         return response;
     }
 
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut hits: Vec<(i32, PathBuf, bool)> = Vec::new();
-    raw.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.components().count().cmp(&b.1.components().count()))
-            .then_with(|| a.1.to_string_lossy().to_lowercase().cmp(&b.1.to_string_lossy().to_lowercase()))
-    });
-    let mut capped = false;
-    for (score, path, is_dir) in raw {
-        let key = path.to_string_lossy().replace('/', "\\").to_lowercase();
-        if !seen.insert(key) {
-            continue;
-        }
-        if hits.len() >= max {
-            capped = true;
-            break;
-        }
-        hits.push((score, path, is_dir));
-    }
+    let (out_hits, capped) = rank_hits(raw, max);
     response.truncated = any_root_truncated || capped;
-    response.hits = hits
-        .into_iter()
-        .map(|(score, path, is_dir)| {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            SearchHit { path, name, is_dir, score }
-        })
-        .collect();
+    response.hits = out_hits;
     response.elapsed = started.elapsed();
     response
+}
+
+/// Ranks hits by match score, then shallower paths, then lowercased path, deduplicating equal paths
+/// that become adjacent after sorting. Path keys live in one byte pool instead of a String per hit.
+fn rank_hits(mut raw: Vec<(i32, PathBuf, bool)>, max: usize) -> (Vec<SearchHit>, bool) {
+    struct SortableHit {
+        score: i32,
+        depth: u32,
+        key_start: usize,
+        key_len: usize,
+        path: PathBuf,
+        is_dir: bool,
+    }
+    fn append_key(pool: &mut Vec<u8>, text: &str) -> (u32, usize) {
+        let start = pool.len();
+        let mut depth = 0u32;
+        if text.is_ascii() {
+            for &b in text.as_bytes() {
+                if b == b'\\' || b == b'/' {
+                    depth += 1;
+                    if b == b'/' {
+                        pool.push(b'\\');
+                        continue;
+                    }
+                }
+                pool.push(b.to_ascii_lowercase());
+            }
+        } else {
+            for c in text.chars() {
+                if c == '\\' || c == '/' {
+                    depth += 1;
+                }
+                if c == '/' {
+                    pool.push(b'\\');
+                } else {
+                    let mut buf = [0u8; 4];
+                    for lc in c.to_lowercase() {
+                        pool.extend_from_slice(lc.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+            }
+        }
+        (depth, pool.len() - start)
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 16);
+    let count = raw.len();
+    let (mut ranked, key_pool): (Vec<SortableHit>, Vec<u8>) = if count < 8192 || threads == 1 {
+        let mut key_pool = Vec::with_capacity(count.saturating_mul(64));
+        let mut ranked = Vec::with_capacity(count);
+        for (score, path, is_dir) in raw {
+            let key_start = key_pool.len();
+            let (depth, key_len) = append_key(&mut key_pool, &path.to_string_lossy());
+            ranked.push(SortableHit { score, depth, key_start, key_len, path, is_dir });
+        }
+        (ranked, key_pool)
+    } else {
+        let per = count.div_ceil(threads).max(1);
+        let mut raw_parts: Vec<&mut [(i32, PathBuf, bool)]> = raw.chunks_mut(per).collect();
+        let parts: Vec<(Vec<SortableHit>, Vec<u8>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = raw_parts
+                .drain(..)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut pool = Vec::with_capacity(chunk.len().saturating_mul(64));
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for (score, path_slot, is_dir) in chunk.iter_mut() {
+                            let (score, is_dir) = (*score, *is_dir);
+                            let path = std::mem::take(path_slot);
+                            let key_start = pool.len();
+                            let (depth, key_len) = append_key(&mut pool, &path.to_string_lossy());
+                            local.push(SortableHit { score, depth, key_start, key_len, path, is_dir });
+                        }
+                        (local, pool)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        let total: usize = parts.iter().map(|(_, pool)| pool.len()).sum();
+        let mut key_pool = Vec::with_capacity(total);
+        let mut ranked = Vec::with_capacity(count);
+        for (mut local, pool) in parts {
+            let base = key_pool.len();
+            key_pool.extend_from_slice(&pool);
+            for mut hit in local.drain(..) {
+                hit.key_start += base;
+                ranked.push(hit);
+            }
+        }
+        (ranked, key_pool)
+    };
+    ranked.sort_unstable_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.depth.cmp(&b.depth))
+            .then_with(|| {
+                key_pool[a.key_start..a.key_start + a.key_len].cmp(&key_pool[b.key_start..b.key_start + b.key_len])
+            })
+    });
+    let mut out_hits = Vec::with_capacity(ranked.len().min(max));
+    let mut capped = false;
+    let mut last_key: Option<(usize, usize)> = None;
+    if ranked.len() < 8192 || threads == 1 {
+        for hit in ranked {
+            if let Some((start, len)) = last_key
+                && key_pool[start..start + len] == key_pool[hit.key_start..hit.key_start + hit.key_len]
+            {
+                continue;
+            }
+            if out_hits.len() >= max {
+                capped = true;
+                break;
+            }
+            let name = hit.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            out_hits.push(SearchHit { path: hit.path, name, is_dir: hit.is_dir, score: hit.score });
+            last_key = Some((hit.key_start, hit.key_len));
+        }
+        return (out_hits, capped);
+    }
+    // Turning every hit into its name String is per-hit allocation work: split it across workers.
+    let per = ranked.len().div_ceil(threads).max(1);
+    let pool = &key_pool;
+    let parts: Vec<Vec<(usize, usize, SearchHit)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = ranked
+            .chunks_mut(per)
+            .map(|chunk| {
+                s.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    let mut prev: Option<(usize, usize)> = None;
+                    for hit in chunk.iter_mut() {
+                        let key = (hit.key_start, hit.key_len);
+                        if let Some((start, len)) = prev
+                            && pool[start..start + len] == pool[key.0..key.0 + key.1]
+                        {
+                            continue;
+                        }
+                        prev = Some(key);
+                        let path = std::mem::take(&mut hit.path);
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        local.push((key.0, key.1, SearchHit { path, name, is_dir: hit.is_dir, score: hit.score }));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    'outer: for chunk in parts {
+        for (start, len, hit) in chunk {
+            if let Some((last_start, last_len)) = last_key
+                && key_pool[last_start..last_start + last_len] == key_pool[start..start + len]
+            {
+                continue;
+            }
+            if out_hits.len() >= max {
+                capped = true;
+                break 'outer;
+            }
+            out_hits.push(hit);
+            last_key = Some((start, len));
+        }
+    }
+    (out_hits, capped)
 }
 
 #[cfg(test)]
@@ -712,6 +853,33 @@ mod tests {
     }
 
     #[test]
+    fn default_request_leaves_everything_off_and_is_uncapped() {
+        let request = SearchRequest::default();
+        assert!(!request.use_everything);
+        assert_eq!(request.max_results, super::DEFAULT_MAX_RESULTS);
+        assert_eq!(request.max_results, 0, "0 means every match");
+    }
+
+    #[test]
+    fn ranking_large_batches_dedups_and_caps() {
+        let mut raw = Vec::new();
+        for i in 0..9000 {
+            let path = PathBuf::from(format!(r"C:\bulk\dir{}\item-{i:05}.txt", i % 7));
+            raw.push(((i % 5) as i32, path, false));
+        }
+        let target = PathBuf::from(r"C:\bulk\dir0\item-00000.txt");
+        raw.push((0, target.clone(), false));
+        let (hits, capped) = super::rank_hits(raw.clone(), usize::MAX);
+        assert!(!capped);
+        assert_eq!(hits.len(), 9000, "the parallel ranking path keeps every distinct path");
+        assert_eq!(hits.iter().filter(|hit| hit.path == target).count(), 1);
+        assert!(hits.windows(2).all(|pair| pair[0].score >= pair[1].score));
+        let (capped_hits, capped) = super::rank_hits(raw, 100);
+        assert!(capped);
+        assert_eq!(capped_hits.len(), 100);
+    }
+
+    #[test]
     fn blank_and_cancelled_searches_stop_before_touching_roots() {
         let cancel = AtomicBool::new(false);
         let blank = search(&SearchRequest::default(), &cancel);
@@ -735,6 +903,11 @@ mod tests {
         std::fs::write(root.join("2024_04"), b"x").unwrap();
         std::fs::write(root.join("2024.txt"), b"x").unwrap();
         std::fs::write(target.join("rapor.txt"), b"x").unwrap();
+        let bulk = root.join("bulk");
+        std::fs::create_dir_all(&bulk).unwrap();
+        for i in 0..650 {
+            std::fs::write(bulk.join(format!("rfbulk-{i:03}.txt")), b"x").unwrap();
+        }
         crate::indexer::start(vec![root.clone()], index_dir);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while crate::indexer::search_roots().iter().any(|(_, state, ..)| *state != State::Ready) && std::time::Instant::now() < deadline {
@@ -761,6 +934,11 @@ mod tests {
         let found = search(&only_folders, &cancel);
         let names: Vec<String> = found.hits.iter().map(|h| h.name.clone()).collect();
         assert_eq!(names, vec!["2024"], "folder: with a path keeps only the matching folder: {:?}", found.hits);
+        let many = SearchRequest { query: parse("rfbulk-"), ..Default::default() };
+        let found = search(&many, &cancel);
+        assert_eq!(found.hits.len(), 650, "the default request lists every match past the old 200 and 600-name caps");
+        assert!(!found.truncated);
+        assert!(!found.hits.iter().any(|h| h.name.contains("rapor")));
         crate::indexer::stop();
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -4934,7 +4934,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::Search,
         t!("Dosya aramasında Everything'i kullan"),
-        Some(t!("Ctrl+Shift+E ile açılan dosya aramasında Everything çalışıyorsa adaylar onun dizininden de gelir; sonuçları yine Rust motoru süzer ve sıralar. Klasör boyutları ve Hızlı Atla ayarları bundan etkilenmez.")),
+        Some(t!("Varsayılan olarak kapalıdır. Ctrl+Shift+E ile açılan dosya aramasında Everything çalışıyorsa adaylar onun dizininden de gelir; sonuçları yine Rust motoru süzer ve sıralar. Klasör boyutları ve Hızlı Atla ayarları bundan etkilenmez.")),
         sw("search-use-everything", p, s.search_use_everything, |s, v| s.search_use_everything = v),
     ));
     // while a drive's first build runs, keep the status line moving: the entries counted so far

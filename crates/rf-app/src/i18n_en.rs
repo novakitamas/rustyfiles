@@ -3461,7 +3461,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Remove this FTP server from the saved locations? Files on the server are not deleted.", "Remove this FTP server from the saved locations? Files on the server are not deleted."),
     ("Properties are not shown for items on an FTP server yet.", "Properties are not shown for items on an FTP server yet."),
     ("Dosya aramasında Everything'i kullan", "Use Everything in file search"),
-    ("Ctrl+Shift+E ile açılan dosya aramasında Everything çalışıyorsa adaylar onun dizininden de gelir; sonuçları yine Rust motoru süzer ve sıralar. Klasör boyutları ve Hızlı Atla ayarları bundan etkilenmez.", "In the Ctrl+Shift+E file search, when Everything is running its index also supplies candidates; the Rust engine still filters and ranks every result. Folder sizes and Quick Jump settings are unaffected."),
+    ("Varsayılan olarak kapalıdır. Ctrl+Shift+E ile açılan dosya aramasında Everything çalışıyorsa adaylar onun dizininden de gelir; sonuçları yine Rust motoru süzer ve sıralar. Klasör boyutları ve Hızlı Atla ayarları bundan etkilenmez.", "Off by default. In the Ctrl+Shift+E file search, when Everything is running its index also supplies candidates; the Rust engine still filters and ranks every result. Folder sizes and Quick Jump settings are unaffected."),
     // F1 file search (Everything-like): English in both places, the Turkish is for the maintainer
     ("Search files…", "Search files…"),
     ("Search files and folders…", "Search files and folders…"),

@@ -399,7 +399,7 @@ pub fn search_expression(expression: &str, dirs_only: bool, max: usize) -> Vec<(
         return Vec::new();
     }
     let expr = if dirs_only { format!("folder: {expression}") } else { expression.to_string() };
-    let cap = max.min(1000) as u32;
+    let cap = max.min(u32::MAX as usize) as u32;
     match query_with(&expr, REQUEST_FULL_PATH_AND_NAME, MATCHDIACRITICS, cap, SORT_PATH_ASCENDING) {
         Ok(found) => found.into_iter().filter(|f| !f.name.is_empty()).map(|f| (PathBuf::from(f.name), f.dir)).collect(),
         Err(e) => {
