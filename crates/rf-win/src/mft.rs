@@ -463,6 +463,16 @@ impl Table {
 /// Reads the whole MFT of a volume (`C:`, a drive letter with its colon) into a [`Table`]. Needs administrator rights (the volume is
 /// opened for reading); `cancel` stops it. The records are read in large sequential pieces, the way the disk is fastest.
 pub fn read_volume(volume: &str, cancel: &std::sync::atomic::AtomicBool) -> std::io::Result<Table> {
+    read_volume_progress(volume, cancel, |_, _| {})
+}
+
+/// Like [`read_volume`], and `progress(entries, bytes)` is called after each parsed piece while it reads, so a slow disk shows
+/// movement instead of staying at zero until the whole table is done.
+pub fn read_volume_progress(
+    volume: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut progress: impl FnMut(u64, u64),
+) -> std::io::Result<Table> {
     use std::io::{Error, ErrorKind};
     use std::os::windows::fs::{FileExt, OpenOptionsExt};
     let file = std::fs::OpenOptions::new()
@@ -543,6 +553,7 @@ pub fn read_volume(volume: &str, cancel: &std::sync::atomic::AtomicBool) -> std:
     };
     std::thread::scope(|sc| -> std::io::Result<()> {
         let reader = sc.spawn(read_all);
+        let mut bytes_seen = 0u64;
         for piece in rx {
             let (first, mut buf, got) = piece?;
             use rayon::prelude::*;
@@ -556,8 +567,12 @@ pub fn read_volume(volume: &str, cancel: &std::sync::atomic::AtomicBool) -> std:
                 })
                 .collect();
             for r in records {
+                if r.base.is_none() && !r.dir {
+                    bytes_seen = bytes_seen.saturating_add(r.size);
+                }
                 t.add(r);
             }
+            progress(t.links.len() as u64, bytes_seen);
         }
         reader.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
     })?;

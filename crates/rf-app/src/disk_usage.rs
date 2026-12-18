@@ -1,7 +1,7 @@
 //! Disk usage page (Location::DiskUsage): where the space under a folder or drive goes.
 //! The walk is [`rf_win::diskusage`] (below-normal priority, closing the tab stops it); this
 //! file draws the result: the current folder's children as a list, biggest first, and as a
-//! squarified treemap (folders show their own children inside them, one level deep). A second tab finds duplicate files under the
+//! squarified treemap (folders show their children inside them as deep as their rectangles allow, WizTree-like). A second tab finds duplicate files under the
 //! folder shown (`disk_dupes`, issue 1378).
 
 use std::path::PathBuf;
@@ -27,11 +27,13 @@ const MIN_RECT: f32 = 3.;
 /// Height of a folder's name strip inside the treemap.
 const HEAD_H: f32 = 17.;
 /// A folder rectangle shows its children when it is at least this big.
-const NEST_MIN: (f32, f32) = (70., 46.);
+const NEST_MIN: (f32, f32) = (48., 30.);
 /// Cells stop growing here, so one huge folder cannot make redrawing the page cost without bound.
-const MAX_CELLS: usize = 4000;
+const MAX_CELLS: usize = 6000;
 /// Deepest nesting drawn at once; deeper folders are reached by opening them.
 const MAX_DEPTH: usize = 24;
+/// A folder smaller than this is not split into its children without a title strip.
+const MIN_SPLIT: (f32, f32) = (18., 18.);
 
 /// Tab and breadcrumb title: "Disk kullanımı — Windows".
 pub fn title(root: &std::path::Path) -> String {
@@ -96,7 +98,7 @@ pub struct DiskUsageView {
 impl DiskUsageView {
     pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
-            // on a spinning NTFS disk with the administrator switch on, the file table comes first (#1155); the walk is the fallback
+            // on a fixed local NTFS disk with the administrator switch on, the file table comes first (#1155); the walk is the fallback
             scan: Some(DiskScan::start_with(root.clone(), crate::admin_helper::fast_tree)),
             root,
             progress: (0, 0),
@@ -391,15 +393,22 @@ fn place_cells(t: &DiskTree, m: Metric, ids: &[u32], bounds: Rect, nested: bool,
             continue;
         }
         out.push(Cell { id, rect: r, head: false, nested });
-        if !t.is_dir(id) || r.w < NEST_MIN.0 || r.h < NEST_MIN.1 {
+        if !t.is_dir(id) {
             continue;
         }
-        // the folder's name strip, then its children inside the rest
-        out.push(Cell { id, rect: Rect::new(r.x, r.y, r.w, HEAD_H), head: true, nested: false });
-        if depth + 1 >= MAX_DEPTH {
+        let (inner, recurse) = if r.w >= NEST_MIN.0 && r.h >= NEST_MIN.1 {
+            // the folder's name strip, then its children inside the rest
+            out.push(Cell { id, rect: Rect::new(r.x, r.y, r.w, HEAD_H), head: true, nested: false });
+            (Rect::new(r.x + 3., r.y + HEAD_H, (r.w - 6.).max(0.), (r.h - HEAD_H - 3.).max(0.)), true)
+        } else if r.w >= MIN_SPLIT.0 && r.h >= MIN_SPLIT.1 {
+            // too small for its own title strip, but still shows what fills it
+            (r, true)
+        } else {
+            (r, false)
+        };
+        if !recurse || depth + 1 >= MAX_DEPTH {
             continue;
         }
-        let inner = Rect::new(r.x + 3., r.y + HEAD_H, (r.w - 6.).max(0.), (r.h - HEAD_H - 3.).max(0.));
         let sub = t.sorted_children(id, m);
         place_cells(t, m, &sub, inner, true, depth + 1, out);
     }
@@ -417,6 +426,91 @@ fn category_of(t: &DiskTree, id: u32) -> icons::Category {
     }
     let name = t.name(id);
     name.rsplit_once('.').map_or(icons::Category::Other, |(_, e)| icons::category_for_ext(&e.to_ascii_lowercase()))
+}
+
+/// WizTree-like tile colors: saturated file tiles on charcoal folder blocks.
+const WIZ_PALETTE: [u32; 16] = [
+    0xC9B62C, // gold
+    0x98A12B, // olive
+    0x3DAE36, // green
+    0x55C83C, // bright green
+    0xD9791F, // orange
+    0xE3A02C, // amber
+    0xC8512B, // red-orange
+    0xA93A36, // brick
+    0xD62E82, // magenta
+    0xB541AA, // pink-purple
+    0x7B32B8, // purple
+    0x5D3DA0, // violet
+    0x2F7FD3, // blue
+    0x249BC6, // cyan-blue
+    0x22B4B0, // cyan
+    0x8C929B, // steel grey
+];
+
+/// Title of a tile like WizTree writes it: folders end in a backslash, files do not.
+fn wiz_name(name: &str, is_dir: bool) -> String {
+    if is_dir {
+        format!("{name}\\")
+    } else {
+        name.to_string()
+    }
+}
+
+/// The fixed ` (size)` part of a title; flex ellipsis cuts only the name before it.
+fn wiz_size(weight: u64) -> String {
+    format!(" ({})", format::size(weight))
+}
+
+/// WizTree-like color of a file tile: stable per extension, with the large system files and common media kinds in their
+/// familiar hues.
+fn wiz_color_for(name: &str, dark: bool) -> gpui_kit::Hsla {
+    let lower = name.to_ascii_lowercase();
+    let hex = if lower == "pagefile.sys" {
+        0x2F86D6
+    } else if lower == "hiberfil.sys" {
+        0x28BCD0
+    } else {
+        let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        let slot = match ext {
+            "pak" => 0,
+            "vpk" => 10,
+            "" => 15,
+            _ => {
+                use icons::Category::*;
+                match icons::category_for_ext(ext) {
+                    Video => 10,
+                    Image => 8,
+                    Audio => 4,
+                    Archive => 6,
+                    Document | Spreadsheet | Pdf => 0,
+                    Code => 13,
+                    Executable => if ext == "sys" { 12 } else if ext == "dll" { 4 } else { 2 },
+                    Text => 1,
+                    Other => {
+                        let mut h = 2166136261u32;
+                        for b in ext.bytes() {
+                            h ^= b as u32;
+                            h = h.wrapping_mul(16777619);
+                        }
+                        (h as usize) % WIZ_PALETTE.len()
+                    }
+                    Folder => 15,
+                }
+            }
+        };
+        WIZ_PALETTE[slot]
+    };
+    let mut c: gpui_kit::Hsla = gpui::rgb(hex).into();
+    if !dark {
+        c.l *= 0.88;
+    }
+    c
+}
+
+fn wiz_shade(mut c: gpui_kit::Hsla, delta_l: f32) -> gpui_kit::Hsla {
+    c.l = (c.l + delta_l).clamp(0.0, 1.0);
+    c
 }
 
 fn count(n: u64) -> String {
@@ -614,25 +708,35 @@ impl Render for DiskUsageView {
         let hover = self.hover;
         let selected = self.selected;
         let dark = p.dark;
-        let folder_bg = if dark { hsla(0., 0., 1., 0.07) } else { hsla(0., 0., 0., 0.06) };
-        let folder_head = if dark { hsla(0., 0., 1., 0.12) } else { hsla(0., 0., 0., 0.10) };
         let cells: Vec<(u32, Rect, bool, bool)> = self.layout(aw, ah).iter().map(|c| (c.id, c.rect, c.head, c.nested)).collect();
         let t = self.tree.as_ref().expect("tree");
-        let mut map = div().relative().size_full().overflow_hidden();
-        // a folder's label is measured as it is drawn, to tell how much of "name  size  share" fits (issue 1217)
-        let xs = px(f32::from(window.rem_size()) * 0.75);
-        let style = window.text_style();
-        let measure = |s: &str| f32::from(window.text_system().layout_line(s, xs, &[style.to_run(s.len())], None).width);
-        for (i, &(id, r, head, nested)) in cells.iter().enumerate() {
+        let map_bg = if dark { hsla(210. / 360., 0.08, 0.06, 1.) } else { p.content_bg };
+        let mut map = div().relative().size_full().overflow_hidden().bg(map_bg);
+        for (i, &(id, r, head, _)) in cells.iter().enumerate() {
             let is_dir = t.is_dir(id);
-            let cat = category_of(t, id);
             let lit = hover == Some(id) || selected == Some(id);
-            let base = if is_dir {
-                if head { folder_head } else { folder_bg }
+            let weight = t.weight(id, metric);
+            let bg = if is_dir {
+                let (top, bottom) = if head {
+                    if dark {
+                        (hsla(210. / 360., 0.07, 0.25, 1.), hsla(210. / 360., 0.07, 0.17, 1.))
+                    } else {
+                        (hsla(210. / 360., 0.08, 0.88, 1.), hsla(210. / 360., 0.08, 0.82, 1.))
+                    }
+                } else if dark {
+                    (hsla(210. / 360., 0.07, 0.18, 1.), hsla(210. / 360., 0.07, 0.11, 1.))
+                } else {
+                    (hsla(210. / 360., 0.08, 0.94, 1.), hsla(210. / 360., 0.08, 0.88, 1.))
+                };
+                linear_gradient(180., linear_color_stop(top, 0.), linear_color_stop(bottom, 1.))
             } else {
-                let mut c = theme::kind_color(cat, dark);
-                c.a = if lit { 1.0 } else { 0.82 };
-                c
+                let base = wiz_color_for(t.name(id), dark);
+                let (top, bottom) = if lit {
+                    (wiz_shade(base, 0.06), wiz_shade(base, -0.05))
+                } else {
+                    (wiz_shade(base, 0.10), wiz_shade(base, -0.12))
+                };
+                linear_gradient(135., linear_color_stop(top, 0.), linear_color_stop(bottom, 1.))
             };
             let mut cell = div()
                 .id(("du-cell", i))
@@ -641,18 +745,16 @@ impl Render for DiskUsageView {
                 .top(px(r.y))
                 .w(px(r.w))
                 .h(px(r.h))
-                .rounded(px(if r.w > 14. && r.h > 14. { 4. } else { 1.5 }))
+                .rounded(px(if r.w > 14. && r.h > 14. { 2. } else { 0. }))
                 .overflow_hidden()
-                .bg(base)
+                .bg(bg)
                 // every tile has its 1 px border, clear when it shows none: one added only under the pointer moved the text by a pixel
                 // (a Discord report)
                 .when(!head, |d| {
                     d.border_1().border_color(if lit {
-                        p.text_secondary
-                    } else if is_dir && !nested {
-                        p.border
+                        gpui::white()
                     } else {
-                        gpui_kit::transparent_black()
+                        hsla(0., 0., 0., if dark { 0.55 } else { 0.32 })
                     })
                 })
                 .cursor_pointer()
@@ -668,44 +770,45 @@ impl Render for DiskUsageView {
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |v, _, _, cx| v.open_in_new_tab(id, cx)));
             // a folder's body sits behind its children: only its strip and the empty part take
             // clicks, which is the same folder either way
-            let label_color = if is_dir { p.text } else { gpui::white() };
-            let weight = t.weight(id, metric);
+            let label_color = if is_dir { if dark { gpui::white() } else { p.text } } else { gpui::white() };
             let share = t.parent(id).map(|up| t.weight(up, metric)).and_then(|whole| share_text(weight, whole));
-            // a folder shows its size and share after its name as far as they fit, the share first to go (issue 1217); the strip is
-            // semibold, measured in the regular weight, hence the slack
-            let fits = |room: f32| {
-                let (name, size) = (measure(t.name(id)), measure(&format::size(weight)));
-                label_parts(name + 4., size, share.as_deref().map_or(f32::INFINITY, measure), 6., room)
-            };
+            let title = wiz_name(t.name(id), is_dir);
+            let tail = wiz_size(weight);
+            let has_head = !head && cells.get(i + 1).is_some_and(|&(next_id, _, next_head, _)| next_id == id && next_head);
             if head {
-                let (_, with_share) = fits(r.w - 12.);
-                cell = cell.px_1p5().flex().items_center().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(label_color).whitespace_nowrap().child(div().min_w_0().overflow_hidden().text_ellipsis().child(t.name(id).to_string()))
-                    // (the size keeps its room: in a narrow column it was the part cut off, issue 1217)
-                    .child(div().flex_shrink_0().ml_1p5().child(format::size(weight)))
-                    .when_some(share.clone().filter(|_| with_share), |d, s| d.child(div().flex_shrink_0().ml_1p5().opacity(0.7).child(s)));
-            } else if !is_dir && r.w > 44. && r.h > 20. {
-                // the size first and the name under it when there is room: a small tile showed a cut name and no size (issue 1217)
-                let two = r.h > 36.;
                 cell = cell
-                    .p_1()
+                    .px_1()
+                    .flex()
+                    .items_center()
                     .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(label_color)
-                    .child(div().overflow_hidden().whitespace_nowrap().child(format::size(t.weight(id, metric))))
-                    .when(two, |d| d.child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().opacity(0.85).child(t.name(id).to_string())));
-            } else if is_dir && !head && !cells.iter().any(|&(i2, _, h2, _)| h2 && i2 == id) && r.w > 44. && r.h > 20. {
-                // a folder without room for its children (or one inside another folder): its name, and its size and share when they fit
-                // (issue 1217: a 40 px high folder read just "z")
-                let (with_size, with_share) = fits(r.w - 10.);
+                    .whitespace_nowrap()
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().child(title))
+                    .child(div().flex_shrink_0().child(tail));
+            } else if !is_dir && r.w > 44. && r.h > 20. {
                 cell = cell
-                    .p_1()
+                    .px_1()
+                    .pt_0p5()
                     .flex()
                     .items_start()
                     .text_xs()
                     .text_color(label_color)
                     .whitespace_nowrap()
-                    .child(div().min_w_0().overflow_hidden().text_ellipsis().child(t.name(id).to_string()))
-                    .when(with_size, |d| d.child(div().flex_shrink_0().ml_1p5().child(format::size(weight))))
-                    .when_some(share.clone().filter(|_| with_share), |d, s| d.child(div().flex_shrink_0().ml_1p5().opacity(0.7).child(s)));
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().child(title))
+                    .child(div().flex_shrink_0().child(tail));
+            } else if is_dir && !head && !has_head && r.w > 36. && r.h > 14. {
+                cell = cell
+                    .px_1()
+                    .pt_0p5()
+                    .flex()
+                    .items_start()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(label_color)
+                    .whitespace_nowrap()
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().child(title))
+                    .child(div().flex_shrink_0().child(tail));
             }
             // every tile tells its name, size and share of its folder under the pointer, however small it is (issue 1217)
             let tip = match share {
@@ -782,6 +885,11 @@ impl DiskUsageView {
     fn render_scanning(&self, p: &Palette) -> impl IntoElement {
         let (entries, bytes) = self.progress;
         let secs = self.started.elapsed().as_secs();
+        let detail = if entries == 0 && bytes == 0 {
+            format!("{} · {} s", t!("Dosya tablosu okunuyor…"), secs)
+        } else {
+            format!("{} {} · {} · {} s", count(entries), t!("öğe"), format::size(bytes), secs)
+        };
         v_flex()
             .size_full()
             .items_center()
@@ -789,17 +897,9 @@ impl DiskUsageView {
             .gap_2()
             .child(Icon::new(L::ChartPie).size(px(40.)).text_color(p.accent))
             .child(div().text_color(p.text).child(t!("Disk kullanımı hesaplanıyor…")))
-            .child(div().text_sm().text_color(p.text_secondary).child(format!("{} {} · {} · {} s", count(entries), t!("öğe"), format::size(bytes), secs)))
+            .child(div().text_sm().text_color(p.text_secondary).child(detail))
             .child(div().text_xs().text_color(p.text_tertiary).child(t!("Sekmeyi kapatmak taramayı durdurur")))
     }
-}
-
-/// Which of a folder label's size and share fit in `room` px after its name (widths in px, `gap` before each): the size when the
-/// name and it fit, the share only when all three do; a label too short for the size keeps just the name (issue 1217). Pure.
-fn label_parts(name: f32, size: f32, share: f32, gap: f32, room: f32) -> (bool, bool) {
-    let with_size = name + gap + size;
-    let size_fits = with_size <= room;
-    (size_fits, size_fits && with_size + gap + share <= room)
 }
 
 /// The share `part` has of `whole`, for a tile's tooltip: whole percents written as the list beside writes them (`i18n::pct`), and
@@ -827,15 +927,20 @@ mod share_tests {
     }
 
     #[test]
-    fn a_folder_label_drops_the_share_then_the_size_and_keeps_the_name() {
-        use super::label_parts;
-        // name 20, size 40, share 20, gaps 6: name+size needs 66, all three 92
-        assert_eq!(label_parts(20., 40., 20., 6., 200.), (true, true));
-        assert_eq!(label_parts(20., 40., 20., 6., 92.), (true, true), "exactly enough");
-        assert_eq!(label_parts(20., 40., 20., 6., 91.), (true, false));
-        assert_eq!(label_parts(20., 40., 20., 6., 66.), (true, false));
-        assert_eq!(label_parts(20., 40., 20., 6., 65.), (false, false), "too short for both keeps the name");
-        assert_eq!(label_parts(20., 40., f32::INFINITY, 6., 1000.), (true, false), "no share to show");
+    fn wiztree_titles_mark_folders_and_keep_the_size_after_the_name() {
+        use super::{wiz_name, wiz_size};
+        assert_eq!(wiz_name("Users", true), "Users\\");
+        assert_eq!(wiz_name("pagefile.sys", false), "pagefile.sys");
+        assert_eq!(wiz_size(500), format!(" ({})", super::format::size(500)));
+    }
+
+    #[test]
+    fn wiztree_colors_follow_the_extension_and_keep_big_system_files_distinct() {
+        use super::wiz_color_for;
+        assert_eq!(wiz_color_for("a.pak", true), wiz_color_for("b.pak", true));
+        assert_ne!(wiz_color_for("a.pak", true), wiz_color_for("b.vpk", true));
+        assert_ne!(wiz_color_for("pagefile.sys", true), wiz_color_for("hiberfil.sys", true));
+        assert_ne!(wiz_color_for("a.vpk", true), wiz_color_for("a.vpk", false), "light theme darkens the tile");
     }
 
     #[test]

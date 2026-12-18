@@ -21,7 +21,8 @@
 use std::io::{self, Read, Write};
 
 pub const MAGIC: [u8; 4] = *b"RFMT";
-pub const WIRE_VERSION: u8 = 1;
+/// 2 adds progress frames while the helper reads the table; readers still accept 1 from an older helper.
+pub const WIRE_VERSION: u8 = 2;
 /// The biggest frame payload either end accepts.
 pub const MAX_FRAME: usize = 1 << 20;
 /// The writer sends a frame when this much is waiting.
@@ -36,6 +37,7 @@ mod tag {
     pub const LINKS: u8 = 2;
     pub const END: u8 = 3;
     pub const ERROR: u8 = 4;
+    pub const PROGRESS: u8 = 5;
 }
 
 /// Why the helper gave up (the code of an ERROR frame).
@@ -118,16 +120,42 @@ pub struct Writer<W: Write> {
     buf: Vec<u8>,
     in_buf: u32,
     total: u64,
+    opened: bool,
 }
 
 impl<W: Write> Writer<W> {
     pub fn new(w: W) -> Self {
-        Writer { w, buf: Vec::with_capacity(FRAME_TARGET + 2048), in_buf: 0, total: 0 }
+        Writer { w, buf: Vec::with_capacity(FRAME_TARGET + 2048), in_buf: 0, total: 0, opened: false }
+    }
+
+    /// Writes the stream header now, so progress frames can go out while the table is still being read; [`Writer::begin`] then
+    /// follows with the table's size once it is known.
+    pub fn open(w: W) -> io::Result<Self> {
+        let mut writer = Writer { w, buf: Vec::with_capacity(FRAME_TARGET + 2048), in_buf: 0, total: 0, opened: false };
+        writer.ensure_open()?;
+        Ok(writer)
+    }
+
+    fn ensure_open(&mut self) -> io::Result<()> {
+        if !self.opened {
+            self.w.write_all(&MAGIC)?;
+            self.w.write_all(&[WIRE_VERSION])?;
+            self.opened = true;
+        }
+        Ok(())
+    }
+
+    /// A reading-progress frame: entries found and file bytes so far. Allowed before BEGIN.
+    pub fn progress(&mut self, entries: u64, bytes: u64) -> io::Result<()> {
+        self.ensure_open()?;
+        let mut p = [0u8; 16];
+        p[..8].copy_from_slice(&entries.to_le_bytes());
+        p[8..].copy_from_slice(&bytes.to_le_bytes());
+        frame(&mut self.w, tag::PROGRESS, &p)
     }
 
     pub fn begin(&mut self, volume: char, records: u32) -> io::Result<()> {
-        self.w.write_all(&MAGIC)?;
-        self.w.write_all(&[WIRE_VERSION])?;
+        self.ensure_open()?;
         let mut p = [0u8; 5];
         p[0] = volume as u8;
         p[1..].copy_from_slice(&records.to_le_bytes());
@@ -169,12 +197,14 @@ impl<W: Write> Writer<W> {
     }
 
     pub fn end(mut self) -> io::Result<()> {
+        self.ensure_open()?;
         self.flush_links()?;
         frame(&mut self.w, tag::END, &(self.total as u32).to_le_bytes())
     }
 
     /// Ends a stream that cannot go on: what was sent stays, the reader sees the error instead of an END.
     pub fn abort(mut self, code: u8) -> io::Result<()> {
+        self.ensure_open()?;
         self.flush_links()?;
         frame(&mut self.w, tag::ERROR, &[code])
     }
@@ -189,20 +219,73 @@ fn u32_at(b: &[u8], o: usize) -> Option<u32> {
 /// `on_link` stay handed (the caller throws its result away on `Err`).
 pub fn read_stream<R: Read>(
     r: &mut R,
-    mut on_link: impl FnMut(&WireLink<'_>),
+    on_link: impl FnMut(&WireLink<'_>),
     mut progress: impl FnMut(u64),
+) -> Result<(char, u64), WireError> {
+    read_stream_inner(r, &mut |entries, _| progress(entries), on_link)
+}
+
+/// Like [`read_stream`], but `progress(entries, bytes)` also hears the helper's reading-progress frames while the file table is
+/// still being read (wire version 2), with the number of entries and file bytes found so far.
+pub fn read_stream_with_progress<R: Read>(
+    r: &mut R,
+    mut on_progress: impl FnMut(u64, u64),
+    on_link: impl FnMut(&WireLink<'_>),
+) -> Result<(char, u64), WireError> {
+    read_stream_inner(r, &mut on_progress, on_link)
+}
+
+fn read_stream_inner<R: Read>(
+    r: &mut R,
+    on_progress: &mut impl FnMut(u64, u64),
+    mut on_link: impl FnMut(&WireLink<'_>),
 ) -> Result<(char, u64), WireError> {
     let mut head = [0u8; 5];
     r.read_exact(&mut head)?;
     if head[..4] != MAGIC {
         return Err(WireError::BadMagic);
     }
-    if head[4] != WIRE_VERSION {
+    // older helpers wrote version 1 (no progress frames); a newer stream than we know is refused
+    if head[4] == 0 || head[4] > WIRE_VERSION {
         return Err(WireError::BadVersion(head[4]));
     }
+    // older helpers wrote version 1 (no progress frames) and closed the pipe right after writing; read its whole stream
+    // before parsing, so the final END frame is off the pipe before that close discards what was left in it
+    if head[4] == 1 {
+        let mut rest = Vec::new();
+        let mut buf = [0u8; 64 << 10];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if rest.len().saturating_add(n) > MAX_V1_STREAM {
+                        return Err(WireError::TooBig);
+                    }
+                    rest.extend_from_slice(&buf[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        let mut slice = &rest[..];
+        return parse_frames(&mut slice, on_progress, on_link);
+    }
+    parse_frames(r, on_progress, on_link)
+}
+
+/// The largest version 1 stream buffered before parsing (an old helper sends a C: drive in some tens of MB; this leaves room
+/// for much larger drives without letting a bad stream allocate without bound).
+const MAX_V1_STREAM: usize = 1 << 30;
+
+fn parse_frames<R: Read + ?Sized>(
+    r: &mut R,
+    on_progress: &mut impl FnMut(u64, u64),
+    mut on_link: impl FnMut(&WireLink<'_>),
+) -> Result<(char, u64), WireError> {
     let mut payload = Vec::new();
     let mut volume = None;
     let mut seen = 0u64;
+    let mut last_bytes = 0u64;
+    let mut got_progress = false;
     loop {
         let mut fh = [0u8; 5];
         r.read_exact(&mut fh)?;
@@ -215,6 +298,16 @@ pub fn read_stream<R: Read>(
         r.read_exact(&mut payload)?;
         match (fh[0], volume) {
             (tag::ERROR, _) => return Err(WireError::Helper(payload.first().copied().unwrap_or(0))),
+            (tag::PROGRESS, _) => {
+                if payload.len() != 16 {
+                    return Err(WireError::Malformed("progress"));
+                }
+                let entries = u64::from_le_bytes(payload[0..8].try_into().map_err(|_| WireError::Malformed("progress"))?);
+                let bytes = u64::from_le_bytes(payload[8..16].try_into().map_err(|_| WireError::Malformed("progress"))?);
+                last_bytes = bytes;
+                got_progress = true;
+                on_progress(entries, bytes);
+            }
             (tag::BEGIN, None) => {
                 if payload.len() != 5 || !payload[0].is_ascii_uppercase() {
                     return Err(WireError::Malformed("begin"));
@@ -259,7 +352,10 @@ pub fn read_stream<R: Read>(
                 if at != payload.len() {
                     return Err(WireError::Malformed("links length"));
                 }
-                progress(seen);
+                // (a version 2 helper already sent progress frames; link counts are the old helper's only progress)
+                if !got_progress {
+                    on_progress(seen, last_bytes);
+                }
             }
             (tag::END, Some(v)) => {
                 if payload.len() != 4 || u32_at(&payload, 0) != Some(seen as u32) || seen > u32::MAX as u64 {
@@ -318,6 +414,36 @@ mod tests {
         let (_, n) = read_stream(&mut &bytes[..], |_| count += 1, |p| steps.push(p)).unwrap();
         assert_eq!((n, count), (20_000, 20_000));
         assert!(steps.len() >= 3 && steps.windows(2).all(|w| w[0] < w[1]) && *steps.last().unwrap() == 20_000);
+    }
+
+    #[test]
+    fn a_cut_old_version_stream_is_refused() {
+        let mut b = encode(&[l(30, 5, true, 0, "dir"), l(31, 30, false, 9, "file")]);
+        b[4] = 1;
+        for cut in 0..b.len() {
+            assert!(decode(&b[..cut]).is_err(), "cut at {cut}");
+        }
+        assert!(decode(&b).is_ok());
+    }
+
+    #[test]
+    fn progress_frames_come_before_the_table_and_old_version_still_reads() {
+        let mut out = Vec::new();
+        {
+            let mut w = Writer::open(&mut out).unwrap();
+            w.progress(12, 345).unwrap();
+            w.begin('D', 1).unwrap();
+            w.link(&l(30, 5, false, 1, "x")).unwrap();
+            w.end().unwrap();
+        }
+        let mut events = Vec::new();
+        let mut links = 0u32;
+        let (v, n) = read_stream_with_progress(&mut &out[..], |entries, bytes| events.push((entries, bytes)), |_| links += 1).unwrap();
+        assert_eq!((v, n, links), ('D', 1, 1));
+        assert_eq!(events, vec![(12, 345)]);
+        let mut old = encode(&[l(30, 5, true, 0, "a")]);
+        old[4] = 1;
+        assert!(decode(&old).is_ok());
     }
 
     #[test]

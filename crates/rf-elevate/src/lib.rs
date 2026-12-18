@@ -34,7 +34,9 @@ pub mod mft;
 /// 5: who may list a folder is read from the folder itself (its descriptor through its file id), not from the volume's $Secure.
 /// 6: the `deleteshared` request (items of the Public Desktop, after the helper's own question).
 /// 7: the `usbstop` and `usbresume` requests (force-stopping an in-use USB drive and bringing it back, #3065).
-pub const HELPER_VERSION: u32 = 7;
+/// 8: the file table stream reports reading progress and is flushed before the pipe closes, so a slow disk shows movement and
+///    the app reads every link.
+pub const HELPER_VERSION: u32 = 8;
 
 /// The helper's file name, beside `rustyfiles.exe` in the app's folder and in Program Files.
 pub const EXE_NAME: &str = "rustyfiles-elevated.exe";
@@ -431,12 +433,18 @@ pub fn listable_folders(t: &mft::Table, listable: &mut dyn FnMut(u32) -> bool) -
 }
 
 pub fn send_table<W: std::io::Write>(t: &mft::Table, letter: char, shown: &[bool], out: W) -> std::io::Result<()> {
+    let mut w = wire::Writer::new(out);
+    w.begin(letter, u32::try_from(t.entries.len()).unwrap_or(u32::MAX))?;
+    send_links(&mut w, t, shown)?;
+    w.end()
+}
+
+/// Sends the links of `t` on a writer whose stream is already open (and whose progress frames may have gone out).
+pub fn send_links<W: std::io::Write>(w: &mut wire::Writer<W>, t: &mft::Table, shown: &[bool]) -> std::io::Result<()> {
     /// FILE_ATTRIBUTE_REPARSE_POINT
     const REPARSE: u32 = 0x400;
     /// Records below this are NTFS's own files ($MFT, $LogFile, $Bitmap...) and the root folder (5).
     const FIRST_USER_RECORD: u32 = 24;
-    let mut w = wire::Writer::new(out);
-    w.begin(letter, u32::try_from(t.entries.len()).unwrap_or(u32::MAX))?;
     for l in &t.links {
         let Some(e) = t.entries.get(l.record as usize) else { continue };
         if !e.used() || l.record < FIRST_USER_RECORD || e.attrs & REPARSE != 0 || !shown.get(l.parent as usize).copied().unwrap_or(false) {
@@ -444,7 +452,7 @@ pub fn send_table<W: std::io::Write>(t: &mft::Table, letter: char, shown: &[bool
         }
         w.link(&wire::WireLink { record: l.record, parent: l.parent, dir: e.dir(), size: if e.dir() { 0 } else { e.size }, name: t.name(l) })?;
     }
-    w.end()
+    Ok(())
 }
 
 /// What the helper's command line asks for.
@@ -518,8 +526,8 @@ mod tests {
     }
 
     #[test]
-    fn the_helper_version_was_raised_for_the_usb_requests() {
-        assert_eq!(HELPER_VERSION, 7);
+    fn the_helper_version_was_raised_for_the_file_table_stream() {
+        assert_eq!(HELPER_VERSION, 8);
     }
 
     #[test]

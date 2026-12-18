@@ -61,9 +61,9 @@ fn probe_mft(letter: Option<&str>) {
             }
             *inside.entry(l.parent).or_default() += 1;
         },
-        |n| {
+        |n, bytes| {
             if last_report.elapsed().as_secs() >= 2 {
-                println!("  {n} names so far ({:.1} s)", started.elapsed().as_secs_f32());
+                println!("  {n} entries, {:.2} GB so far ({:.1} s)", bytes as f64 / 1e9, started.elapsed().as_secs_f32());
                 last_report = std::time::Instant::now();
             }
         },

@@ -156,7 +156,10 @@ pub fn fast_tree(root: &std::path::Path, cancel: &AtomicBool, progress: &rf_win:
             }
             table.add_link(l.record, l.parent, l.dir, l.size, l.name);
         },
-        |n| progress.entries.store(n, Ordering::Relaxed),
+        |n, bytes| {
+            progress.entries.store(n, Ordering::Relaxed);
+            progress.bytes.store(bytes, Ordering::Relaxed);
+        },
     );
     if let Err(e) = answer {
         // (a helper that does not know the request answers a text line: BadMagic. Quiet, it is the expected old-helper case.)
@@ -165,6 +168,7 @@ pub fn fast_tree(root: &std::path::Path, cancel: &AtomicBool, progress: &rf_win:
     }
     let read = started.elapsed();
     progress.entries.store(0, Ordering::Relaxed);
+    progress.bytes.store(0, Ordering::Relaxed);
     let tree = rf_win::diskusage::DiskTree::from_mft(root, &table, cancel, progress);
     log::info!("disk usage: {letter}: from the file table, {} entries, helper {read:?}, tree {:?}", table.links.len(), started.elapsed());
     tree

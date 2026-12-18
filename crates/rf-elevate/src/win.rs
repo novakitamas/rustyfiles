@@ -429,6 +429,7 @@ fn serve_mft(pipe: HANDLE, letter: char) {
         let _ = wire::write_error(out, wire::code::READ_FAILED);
         return;
     };
+    let Ok(mut writer) = wire::Writer::open(out) else { return; };
     let cancel = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let addr = pipe.0 as usize;
@@ -446,14 +447,21 @@ fn serve_mft(pipe: HANDLE, letter: char) {
             }
         })
     };
-    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::mft::read_volume(&format!("{letter}:"), &cancel)));
+    let progress_cancel = cancel.clone();
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::mft::read_volume_progress(&format!("{letter}:"), &cancel, |entries, bytes| {
+            if writer.progress(entries, bytes).is_err() {
+                progress_cancel.store(true, Ordering::Relaxed);
+            }
+        })
+    }));
     done.store(true, Ordering::Relaxed);
     let _ = watcher.join();
     match read {
         Ok(Ok(table)) => {
             // one folder for each security descriptor: its descriptor is asked of Windows by the folder's file id
             let Some(volume) = VolumeRoot::open(letter) else {
-                let _ = wire::write_error(out, wire::code::READ_FAILED);
+                let _ = writer.abort(wire::code::READ_FAILED);
                 return;
             };
             let mut one_folder: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
@@ -464,14 +472,17 @@ fn serve_mft(pipe: HANDLE, letter: char) {
                 one_folder.get(&id).and_then(|&record| volume.descriptor_of(table.file_id(record))).is_some_and(|sd| may_list(&sd, &token))
             });
             // (a write that fails: the app went away; nothing left to do)
-            let _ = crate::send_table(&table, letter, &shown, out);
+            let sent = writer.begin(letter, u32::try_from(table.entries.len()).unwrap_or(u32::MAX))
+                .and_then(|_| crate::send_links(&mut writer, &table, &shown))
+                .and_then(|_| writer.end());
+            let _ = sent;
         }
         Ok(Err(_)) => {
             let code = if cancel.load(Ordering::Relaxed) { wire::code::CANCELLED } else { wire::code::READ_FAILED };
-            let _ = wire::write_error(out, code);
+            let _ = writer.abort(code);
         }
         Err(_) => {
-            let _ = wire::write_error(out, wire::code::READ_FAILED);
+            let _ = writer.abort(wire::code::READ_FAILED);
         }
     }
 }
@@ -924,6 +935,9 @@ pub fn serve() -> u32 {
                 write_line(pipe, "refused");
             }
         }
+        // Wait until the app has read the whole answer: DisconnectNamedPipe throws away bytes still in the pipe (a file table
+        // ends with a small END frame the app had not read yet).
+        let _ = unsafe { windows::Win32::Storage::FileSystem::FlushFileBuffers(pipe) };
         let _ = unsafe { DisconnectNamedPipe(pipe) };
         last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
@@ -1032,14 +1046,15 @@ pub enum MftError {
 /// How long the app waits for a whole file table (the helper's own limit is shorter: this one is for a helper that hangs).
 pub const MFT_CLIENT_TIME_LIMIT: Duration = Duration::from_secs(20 * 60);
 
-/// Asks the helper for the file table of `letter:` and hands every name to `on_link` as it arrives; `progress` gets the number of
-/// links so far. Blocks (never on the interface's thread). `cancel` set: the read stops and the pipe is closed, which stops the helper
-/// too. The caller drops what `on_link` collected when this is `Err`.
+/// Asks the helper for the file table of `letter:` and hands every name to `on_link` as it arrives; `progress(entries, bytes)`
+/// gets the entries and file bytes found so far (the helper's progress frames while it reads, and the link count as they stream
+/// from an older helper). Blocks (never on the interface's thread). `cancel` set: the read stops and the pipe is closed, which
+/// stops the helper too. The caller drops what `on_link` collected when this is `Err`.
 pub fn call_mft(
     letter: char,
     cancel: &AtomicBool,
     on_link: impl FnMut(&wire::WireLink<'_>),
-    progress: impl FnMut(u64),
+    progress: impl FnMut(u64, u64),
 ) -> Result<u64, MftError> {
     let pipe = connect().map_err(MftError::Call)?;
     if !write_line(pipe.0, &Request::Mft(letter).line()) {
@@ -1063,7 +1078,7 @@ pub fn call_mft(
             }
         });
         let mut io = PipeIo { h: pipe.0, stop: Some(stop.clone()) };
-        let r = wire::read_stream(&mut io, on_link, progress);
+        let r = wire::read_stream_with_progress(&mut io, progress, on_link);
         done.store(true, Ordering::Relaxed);
         r
     });
