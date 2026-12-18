@@ -13,7 +13,7 @@
 //! Hard links are counted once per link (like the folder sizes); both the logical size and the
 //! size on disk (rounded up to the volume's clusters) are kept.
 //!
-//! On a hard disk the same tree can instead be built from the volume's NTFS file table
+//! On a fixed local NTFS volume the same tree can instead be built from its file table
 //! ([`DiskTree::from_mft`], #1155): the table is one sequential read where the walk is millions of seeks. It needs administrator
 //! rights, so the table comes from the helper behind the administrator switch (`rf_elevate`); [`DiskScan::start_with`] takes
 //! that as a first try and falls back to the walk whenever it gives nothing.
@@ -460,8 +460,9 @@ impl DiskTree {
 }
 
 /// The drive letter of `root` when its volume's file table may be used for it: `D:` and `D:\\anything` (also `\\\\?\\D:`), a fixed
-/// local NTFS drive on a disk with a seek penalty (a spinning one: the table read wins there, #1155 measured 38 s against a walk
-/// that was not done after 21 minutes; on an SSD the walk is faster). Anything else, and a disk that cannot tell, walks.
+/// local NTFS drive whose disk kind Windows can tell (hard disk or SSD): the table read beats walking millions of folders on both
+/// (#1155 measured 38 s against a walk that was not done after 21 minutes on a hard disk; an SSD reads the table in seconds too).
+/// Anything else, and a disk that cannot tell, walks.
 pub fn mft_volume(root: &Path) -> Option<char> {
     let letter = drive_letter(root)?;
     if crate::drives::kind_of(letter) != crate::drives::DriveKind::Fixed || !is_ntfs(letter) {
@@ -478,10 +479,10 @@ pub fn drive_letter(p: &Path) -> Option<char> {
     (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')).then(|| (b[0] as char).to_ascii_uppercase())
 }
 
-/// Reading the file table beats the walk only on a spinning disk (`seek_penalty == Some(true)`); an SSD (`Some(false)`) walks faster
-/// and a disk that cannot be asked (`None`) stays on the path that always worked.
+/// Reading the file table beats the walk on every disk whose kind Windows can tell (`seek_penalty == Some(true)` for a hard disk,
+/// `Some(false)` for an SSD); a disk that cannot be asked (`None`) stays on the path that always worked.
 pub fn mft_pays_off(seek_penalty: Option<bool>) -> bool {
-    seek_penalty == Some(true)
+    seek_penalty.is_some()
 }
 
 fn is_ntfs(letter: char) -> bool {
@@ -823,9 +824,9 @@ mod tests {
     }
 
     #[test]
-    fn the_file_table_is_for_spinning_disks_only() {
-        assert!(mft_pays_off(Some(true)));
-        assert!(!mft_pays_off(Some(false)), "an SSD walks faster than it reads and builds");
+    fn the_file_table_is_used_on_hard_disks_and_ssds() {
+        assert!(mft_pays_off(Some(true)), "a hard disk benefits most from the table");
+        assert!(mft_pays_off(Some(false)), "an SSD reads the table faster than walking too");
         assert!(!mft_pays_off(None), "a disk that cannot be asked keeps the walk");
         for (p, l) in [
             (r"C:\", Some('C')),

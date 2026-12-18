@@ -28,6 +28,10 @@ const MIN_RECT: f32 = 3.;
 const HEAD_H: f32 = 17.;
 /// A folder rectangle shows its children when it is at least this big.
 const NEST_MIN: (f32, f32) = (70., 46.);
+/// Cells stop growing here, so one huge folder cannot make redrawing the page cost without bound.
+const MAX_CELLS: usize = 4000;
+/// Deepest nesting drawn at once; deeper folders are reached by opening them.
+const MAX_DEPTH: usize = 24;
 
 /// Tab and breadcrumb title: "Disk kullanımı — Windows".
 pub fn title(root: &std::path::Path) -> String {
@@ -368,30 +372,42 @@ pub(crate) fn forget_deleted(cx: &mut App, paths: Vec<PathBuf>) {
     .detach();
 }
 
-fn build_cells(t: &DiskTree, m: Metric, kids: &[u32], w: f32, h: f32) -> Vec<Cell> {
-    let mut out = Vec::new();
-    let weights: Vec<u64> = kids.iter().map(|&k| t.weight(k, m)).collect();
-    let rects = squarify(&weights, Rect::new(0., 0., w, h));
-    for (&id, r) in kids.iter().zip(rects) {
+/// Lays `ids` out in `bounds` and subdivides every folder big enough for its children, a few levels deep like the
+/// treemap of a disk-usage tool, up to the cell and depth limits.
+fn place_cells(t: &DiskTree, m: Metric, ids: &[u32], bounds: Rect, nested: bool, depth: usize, out: &mut Vec<Cell>) {
+    if ids.is_empty() || out.len() >= MAX_CELLS {
+        return;
+    }
+    let weights: Vec<u64> = ids.iter().map(|&k| t.weight(k, m)).collect();
+    for (&id, rect) in ids.iter().zip(squarify(&weights, bounds)) {
+        if out.len() >= MAX_CELLS {
+            return;
+        }
+        if rect.w < MIN_RECT || rect.h < MIN_RECT {
+            continue;
+        }
+        let r = rect.inset(1.);
         if r.w < MIN_RECT || r.h < MIN_RECT {
             continue;
         }
-        let r = r.inset(1.);
-        out.push(Cell { id, rect: r, head: false, nested: false });
+        out.push(Cell { id, rect: r, head: false, nested });
         if !t.is_dir(id) || r.w < NEST_MIN.0 || r.h < NEST_MIN.1 {
             continue;
         }
-        // the folder's children inside it, below its name strip
+        // the folder's name strip, then its children inside the rest
+        out.push(Cell { id, rect: Rect::new(r.x, r.y, r.w, HEAD_H), head: true, nested: false });
+        if depth + 1 >= MAX_DEPTH {
+            continue;
+        }
         let inner = Rect::new(r.x + 3., r.y + HEAD_H, (r.w - 6.).max(0.), (r.h - HEAD_H - 3.).max(0.));
         let sub = t.sorted_children(id, m);
-        let sw: Vec<u64> = sub.iter().map(|&k| t.weight(k, m)).collect();
-        out.push(Cell { id, rect: Rect::new(r.x, r.y, r.w, HEAD_H), head: true, nested: false });
-        for (&c, cr) in sub.iter().zip(squarify(&sw, inner)) {
-            if cr.w >= MIN_RECT && cr.h >= MIN_RECT {
-                out.push(Cell { id: c, rect: cr.inset(0.5), head: false, nested: true });
-            }
-        }
+        place_cells(t, m, &sub, inner, true, depth + 1, out);
     }
+}
+
+fn build_cells(t: &DiskTree, m: Metric, kids: &[u32], w: f32, h: f32) -> Vec<Cell> {
+    let mut out = Vec::new();
+    place_cells(t, m, kids, Rect::new(0., 0., w, h), false, 0, &mut out);
     out
 }
 
@@ -820,5 +836,25 @@ mod share_tests {
         assert_eq!(label_parts(20., 40., 20., 6., 66.), (true, false));
         assert_eq!(label_parts(20., 40., 20., 6., 65.), (false, false), "too short for both keeps the name");
         assert_eq!(label_parts(20., 40., f32::INFINITY, 6., 1000.), (true, false), "no share to show");
+    }
+
+    #[test]
+    fn the_treemap_reaches_deep_folders_and_stays_inside_its_area() {
+        use super::{build_cells, DiskTree, Metric};
+        let root = std::env::temp_dir().join(format!("rf-disk-usage-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::write(root.join("a/b/c/leaf.bin"), vec![1u8; 1000]).unwrap();
+        let tree = DiskTree::build(&root, &std::sync::atomic::AtomicBool::new(false), &Default::default());
+        let kids = tree.sorted_children(0, Metric::Logical);
+        let cells = build_cells(&tree, Metric::Logical, &kids, 900., 600.);
+        let leaf = tree.find(&root.join("a/b/c/leaf.bin")).unwrap();
+        assert!(cells.iter().any(|c| c.id == leaf && !c.head), "the leaf three levels down is drawn");
+        assert!(cells.iter().any(|c| tree.name(c.id) == "c" && c.head), "its folder strip is drawn");
+        for c in &cells {
+            assert!(c.rect.x >= -0.01 && c.rect.y >= -0.01);
+            assert!(c.rect.x + c.rect.w <= 900.01 && c.rect.y + c.rect.h <= 600.01);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

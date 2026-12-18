@@ -397,6 +397,27 @@ impl Table {
         }
     }
 
+    /// Adds one name of an entry from the file-table stream (the administrator helper): the same table as [`Table::add`] builds
+    /// from a record, without a `Record` and a `String` for every link.
+    pub fn add_link(&mut self, record: u32, parent: u32, dir: bool, size: u64, name: &str) {
+        let n = record as usize;
+        if self.entries.len() <= n {
+            self.entries.resize(n + 1, Entry::default());
+        }
+        let e = &mut self.entries[n];
+        e.seq = 0;
+        e.flags |= Entry::USED | if dir { Entry::DIR } else { 0 };
+        e.attrs = if dir { 0x10 } else { 0x20 };
+        e.modified = 0;
+        if !dir {
+            e.size = size;
+            e.flags |= Entry::SIZED;
+        }
+        let off = self.pool.len() as u32;
+        self.pool.push_str(name);
+        self.links.push(Link { record, parent, off, len: name.len() as u32 });
+    }
+
     pub fn name(&self, l: &Link) -> &str {
         &self.pool[l.off as usize..(l.off + l.len) as usize]
     }
@@ -754,6 +775,57 @@ pub(crate) mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_streamed_link_makes_the_same_table_as_a_parsed_record() {
+        let mut by_record = Table::default();
+        by_record.add(Record {
+            number: 30,
+            dir: true,
+            names: vec![Name { parent: 5, name: "Docs".into() }],
+            attrs: 0x10,
+            ..Default::default()
+        });
+        by_record.add(Record {
+            number: 32,
+            names: vec![
+                Name { parent: 30, name: "b.bin".into() },
+                Name { parent: 30, name: "b-link.bin".into() },
+            ],
+            size: 5000,
+            has_size: true,
+            attrs: 0x20,
+            ..Default::default()
+        });
+        let mut by_link = Table::default();
+        // a wire link may arrive before the records around it: the table grows in place
+        by_link.add_link(32, 30, false, 5000, "b-link.bin");
+        by_link.add_link(30, 5, true, 0, "Docs");
+        by_link.add_link(32, 30, false, 5000, "b.bin");
+        assert_eq!(by_link.entries, by_record.entries);
+        let names = |t: &Table| -> Vec<_> { t.links.iter().map(|l| (l.record, l.parent, t.name(l).to_string())).collect() };
+        let mut want = names(&by_record);
+        let mut got = names(&by_link);
+        want.sort();
+        got.sort();
+        assert_eq!(got, want);
+        let under = |t: &Table, parent: u32| -> Vec<String> {
+            let (starts, order) = t.children();
+            let a = starts[parent as usize] as usize;
+            let b = starts[parent as usize + 1] as usize;
+            let mut names: Vec<String> = order[a..b].iter().map(|&k| t.name(&t.links[k as usize]).to_string()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(under(&by_link, 30), under(&by_record, 30));
+        assert_eq!(under(&by_link, 5), under(&by_record, 5));
+        let mut plain = Table::default();
+        plain.add_link(33, 30, true, 0, "Empty");
+        plain.add_link(34, 30, false, 7, "a.txt");
+        assert_eq!(plain.entries[34].size, 7);
+        assert_eq!(plain.entries[34].attrs, 0x20);
+        assert_eq!(plain.entries[33].attrs, 0x10);
     }
 
     #[test]
